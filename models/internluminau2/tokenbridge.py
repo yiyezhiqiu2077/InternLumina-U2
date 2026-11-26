@@ -89,6 +89,9 @@ class CausalAttention(nn.Module):
         if attn_mask is None:
             attn_mask = build_causal_mask(x.size(1)).to(x.device)
             
+        if attn_mask is not None and attn_mask.is_floating_point():
+            attn_mask = attn_mask.to(device=x.device, dtype=x.dtype)
+
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)

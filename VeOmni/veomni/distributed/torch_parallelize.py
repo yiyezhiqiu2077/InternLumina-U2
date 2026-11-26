@@ -286,10 +286,14 @@ def parallelize_model_fsdp2(
 
     # Step 2: Update fsdp2 kwargs
     fsdp_kwargs = {"mesh": parallel_state.fsdp_mesh}
+    if kwargs.pop("fsdp2_cpu_offload", False):
+        from torch.distributed._composable.fsdp import CPUOffloadPolicy
+        fsdp_kwargs["offload_policy"] = CPUOffloadPolicy(pin_memory=True)
     # mp_policy kwargs
-    if enable_mixed_precision:
+    forward_dtype = kwargs.pop("fsdp2_forward_dtype", None)
+    if enable_mixed_precision or forward_dtype is not None:
         mp_policy = MixedPrecisionPolicy(
-            param_dtype=torch.bfloat16,
+            param_dtype=getattr(torch, forward_dtype) if forward_dtype else torch.bfloat16,
             reduce_dtype=torch.float32,
         )
         fsdp_kwargs["mp_policy"] = mp_policy
@@ -389,7 +393,8 @@ def parallelize_model_fsdp2(
         logger.info_rank0("starting to load model weights...")
         if kwargs.get("broadcast_model_weights_from_rank0"):
             logger.info_rank0("Loading model weights from disk on rank0 then broadcasting to other ranks...")
-            rank0_load_and_broadcast_weights(model, weights_path, get_device_type(), dtensor_factory=distribute_tensor)
+            rank0_load_and_broadcast_weights(model, weights_path, get_device_type(), dtensor_factory=distribute_tensor,
+                parameter_device="cpu" if "offload_policy" in fsdp_kwargs else None)
         else:
             logger.info_rank0("Every rank would read weights from disk and expect this to be slow!")
             load_model_weights(model, weights_path, get_device_type(), dtensor_factory=distribute_tensor)

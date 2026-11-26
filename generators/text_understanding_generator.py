@@ -71,14 +71,14 @@ def _validate_checkpoint_layout(checkpoint: str) -> None:
         )
 
 
-def load_inference_model(checkpoint: str, device: str = "cuda"):
+def load_inference_model(checkpoint: str, device: str = "cuda", dtype=torch.bfloat16):
     """Load an SFT checkpoint with the same LM class used in training."""
     _validate_checkpoint_layout(checkpoint)
     from models.internluminau2.modeling_internluminau2 import LLaDA2MoeModelLM
 
     model = LLaDA2MoeModelLM.from_pretrained(
         checkpoint,
-        torch_dtype=torch.bfloat16,
+        torch_dtype=dtype,
         device_map="cpu",
         attn_implementation="sdpa",
     )

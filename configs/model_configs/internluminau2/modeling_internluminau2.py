@@ -187,6 +187,20 @@ class LLaDA2MoeRMSNorm(nn.Module):
 ALL_LAYERNORM_LAYERS.append(LLaDA2MoeRMSNorm)
 
 
+class RegionSizeConditioning(nn.Module):
+    """Target-only original-mask bbox size, measured in AToken grid cells."""
+    def __init__(self, hidden_size, max_grid=128):
+        super().__init__()
+        self.height = nn.Embedding(max_grid + 1, 64)
+        self.width = nn.Embedding(max_grid + 1, 64)
+        self.mlp = nn.Sequential(nn.Linear(128, 256), nn.SiLU(), nn.Linear(256, hidden_size))
+        self.mlp[-1]._live_zero_init = True
+
+    def forward(self, heights, widths):
+        sizes = torch.cat((self.height(heights.long()), self.width(widths.long())), dim=-1)
+        return self.mlp(sizes)
+
+
 class LLaDA2MoeRotaryEmbedding(nn.Module):
     def __init__(self, config: LLaDA2MoeConfig, device=None):
         super().__init__()
@@ -204,6 +218,7 @@ class LLaDA2MoeRotaryEmbedding(nn.Module):
         inv_freq, self.attention_scaling = self.rope_init_fn(self.config, device)
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self.original_inv_freq = self.inv_freq
+        self.type_phase = nn.Parameter(torch.zeros(3, inv_freq.numel()))
 
     @torch.no_grad()
     @dynamic_rope_update  # power user: used with advanced RoPE types (e.g. dynamic rope)
@@ -1108,9 +1123,14 @@ class LLaDA2MoePreTrainedModel(PreTrainedModel):
     def _init_weights(self, module):
         std = self.config.initializer_range
         if isinstance(module, nn.Linear):
-            module.weight.data.normal_(mean=0.0, std=std)
+            module.weight.data.normal_(mean=0.0, std=0.0 if getattr(module, "_live_zero_init", False) else std)
             if module.bias is not None:
                 module.bias.data.zero_()
+        elif isinstance(module, RegionSizeConditioning):
+            nn.init.zeros_(module.mlp[-1].weight)
+            nn.init.zeros_(module.mlp[-1].bias)
+        elif isinstance(module, LLaDA2MoeRotaryEmbedding):
+            nn.init.zeros_(module.type_phase)
         elif isinstance(module, nn.Embedding):
             module.weight.data.normal_(mean=0.0, std=std)
             if module.padding_idx is not None:
@@ -1216,6 +1236,7 @@ class LLaDA2MoeModel(LLaDA2MoePreTrainedModel):
         self._use_flash_attention_2 = config._attn_implementation == "flash_attention_2"
         self.norm = LLaDA2MoeRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.rotary_emb = LLaDA2MoeRotaryEmbedding(config=config)
+        self.region_conditioning = RegionSizeConditioning(config.hidden_size)
         self.gradient_checkpointing = False
         # Initialize weights and apply final processing
         self.post_init()
@@ -1335,6 +1356,20 @@ class LLaDA2MoeModel(LLaDA2MoePreTrainedModel):
                     img_embeds.reshape(img_embeds.size(0), -1)
                 )
             inputs_embeds = flat_embeds.reshape(batch_size, seq_length, -1)
+
+        region_height = kwargs.get("region_height")
+        region_width = kwargs.get("region_width")
+        if region_height is not None and region_width is not None:
+            rh = region_height.to(embedding_device).reshape(batch_size, seq_length).long()
+            rw = region_width.to(embedding_device).reshape(batch_size, seq_length).long()
+            # Zero means no conditioning, also for mixed multitask packs.
+            target = (type_position_ids == 4) & (rh > 0) & (rw > 0)
+            if input_ids is not None:
+                target = target & (input_ids[:, :, 0] != 5001)
+            if target.any():
+                delta = self.region_conditioning(rh[target], rw[target]).to(inputs_embeds.dtype)
+                inputs_embeds = inputs_embeds.clone()
+                inputs_embeds[target] = inputs_embeds[target] + delta
 
 
 
@@ -1575,6 +1610,17 @@ class LLaDA2MoeModel(LLaDA2MoePreTrainedModel):
 
         # create position embeddings to be shared across the decoder layers
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        if getattr(self.config, "live_token_type_rope", True):
+            # type_position_ids are roles, position_ids remain original absolute positions.
+            roles = torch.zeros_like(type_position_ids)
+            roles[type_position_ids == 2] = 1
+            roles[type_position_ids == 4] = 2
+            # Outside RotaryEmbedding.forward's no_grad: phases receive gradients.
+            phase = self.rotary_emb.type_phase[roles].float()
+            phase = torch.cat((phase, phase), dim=-1)
+            cos, sin = position_embeddings
+            dc, ds = phase.cos().to(cos.dtype), phase.sin().to(sin.dtype)
+            position_embeddings = (cos * dc - sin * ds, sin * dc + cos * ds)
 
         # decoder layers
         all_hidden_states = () if output_hidden_states else None
@@ -1669,7 +1715,6 @@ class MultiCodebookARHead(nn.Module):
         # Conditioning projection: hidden_states -> channel space.
         self.condition_proj = nn.Linear(hidden_size, channel_embed_dim)
 
-        # Channel-position and timestep embeddings (similar to TokenBridge).
         self.channel_embed = nn.Parameter(
             torch.zeros(1, num_codebooks, channel_embed_dim)
         )
@@ -1705,7 +1750,6 @@ class MultiCodebookARHead(nn.Module):
         self.channel_final = FinalLayer(channel_embed_dim, norm_layer=partial(nn.LayerNorm, eps=1e-6))
 
 
-        # Initialization follows TokenBridge's style; all weights are learned fresh.
         self._init_own_weights()
 
     def _init_own_weights(self):
@@ -1789,7 +1833,6 @@ class LLaDA2MoeModelLM(LLaDA2MoePreTrainedModel, GenerationMixin):
                 for _ in range(self.num_codebooks)
             ])
         self.lm_head = nn.Linear(config.hidden_size, 157184, bias=False)
-        # self.codebook_proj = nn.Linear(config.hidden_size, 8*config.hidden_size, bias=False)
 
         self.multi_codebook_head = MultiCodebookARHead(
             hidden_size=config.hidden_size,
@@ -1837,6 +1880,7 @@ class LLaDA2MoeModelLM(LLaDA2MoePreTrainedModel, GenerationMixin):
             + [self.multi_codebook_head]              # img codebook head
             + list(self.model.img_embeddings)          # img input embeddings
             + [self.model.img_embeddings_proj]         # img input projection
+            + [self.model.region_conditioning, self.model.rotary_emb]
             + [self.model.word_embeddings]             # text input embeddings
         )
 
@@ -1884,6 +1928,10 @@ class LLaDA2MoeModelLM(LLaDA2MoePreTrainedModel, GenerationMixin):
         >>> # Use infer_1024_sft.sh or a task-specific infer_*_sft.py entrypoint
         >>> # for modality-aware block-diffusion generation.
         ```"""
+        dimo_request = kwargs.pop("dimo_request", None)
+        if dimo_request is not None:
+            from .dimo import forward_dimo
+            return forward_dimo(self, dimo_request)
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
@@ -1995,7 +2043,7 @@ class LLaDA2MoeModelLM(LLaDA2MoePreTrainedModel, GenerationMixin):
                 img_emb = img_emb[:, :-1, :]
 
                 mc_emb = self.multi_codebook_head(
-                    hidden_states_img,   # [num_valid, hidden]
+                    hidden_states_img.to(img_emb.dtype),   # EP combine can return FP32
                     img_emb,             # [num_valid, 7, hidden]
                     temperature=1.0,
                 )
@@ -2023,14 +2071,14 @@ class LLaDA2MoeModelLM(LLaDA2MoePreTrainedModel, GenerationMixin):
                 if infer_is_clean_flat.numel() == infer_text_mask.numel():
                     infer_text_mask = infer_text_mask & (infer_is_clean_flat == 0)
             hidden_states_text = hidden_states_flat[infer_text_mask]
-            logits_text = self.lm_head(hidden_states_text)
+            logits_text = self.lm_head(hidden_states_text.to(self.lm_head.weight.dtype))
             return logits_text
 
         # Keep the conventional Transformers call usable for text-only callers.
         # Multimodal decoding should use infer_t2i/infer_mmu, which return the
         # modality-specific logits expected by the public generators.
         if labels is None:
-            logits = self.lm_head(hidden_states)
+            logits = self.lm_head(hidden_states.to(self.lm_head.weight.dtype))
             if return_dict:
                 return MoeCausalLMOutputWithPast(logits=logits)
             return (logits,)
@@ -2054,7 +2102,7 @@ class LLaDA2MoeModelLM(LLaDA2MoePreTrainedModel, GenerationMixin):
         label_mask_text = text_labels_masked != -100
 
         hidden_states_text = hidden_states_text[label_mask_text]
-        logits_text = self.lm_head(hidden_states_text)
+        logits_text = self.lm_head(hidden_states_text.to(self.lm_head.weight.dtype))
 
 
         if not return_dict:

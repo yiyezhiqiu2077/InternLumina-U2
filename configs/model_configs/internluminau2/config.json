@@ -52,5 +52,7 @@
   "pad_token_id": 156892,
   "partial_rotary_factor": 0.5,
   "use_sliding_window": false,
-  "num_codebooks": 8
+  "num_codebooks": 8,
+  "live_token_type_rope": true,
+  "live_region_conditioning": "target_original_bbox_v1"
 }

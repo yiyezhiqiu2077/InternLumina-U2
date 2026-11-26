@@ -109,8 +109,8 @@ def split_moe_experts(
     return split_state_dict
 
 
-def main(input_path, output_path, mode):
-    torch.set_default_dtype(torch.bfloat16)
+def main(input_path, output_path, mode, dtype="bfloat16"):
+    torch.set_default_dtype(getattr(torch, dtype))
     os.makedirs(output_path, exist_ok=True)
 
     config = AutoConfig.from_pretrained(input_path, trust_remote_code=True)
@@ -132,9 +132,21 @@ def main(input_path, output_path, mode):
     else:
         raise ValueError("unsupport mode")
     
+    config.model_type = "llada2_moe_veomni" if mode == "merge" else "llada2_moe"
     state_dict.clear()
     model_assets = [config, tokenizer]
-    save_model_weights(output_path, new_state_dict, model_assets=model_assets)
+    save_model_weights(output_path, new_state_dict, model_assets=model_assets, save_dtype=dtype)
+    from livemgt.export import export_assets
+    export_assets(output_path, model_type="llada2_moe_veomni" if mode == "merge" else "llada2_moe", dtype=dtype)
+    from pathlib import Path
+    import json
+    provenance_path=Path(input_path)/'TRAINING_PROVENANCE.json'
+    if provenance_path.exists():
+        provenance=json.loads(provenance_path.read_text())
+        previous=provenance.get('weight_dtype')
+        provenance['lossy_conversion']=provenance.get('lossy_conversion',False) or previous!=dtype
+        provenance['weight_dtype']=dtype
+        (Path(output_path)/'TRAINING_PROVENANCE.json').write_text(json.dumps(provenance,indent=2)+'\n')
 
 
 if __name__ == "__main__":
@@ -142,5 +154,6 @@ if __name__ == "__main__":
     parser.add_argument("-i", "--input-path", type=str, required=True)
     parser.add_argument("-o", "--output-path", type=str, required=True)
     parser.add_argument("-m", "--mode", type=str, default="merge", choices=["merge", "split"])
+    parser.add_argument("--dtype", choices=["bfloat16","float32"], default="bfloat16")
     args = parser.parse_args()
-    main(args.input_path, args.output_path, args.mode)
+    main(args.input_path, args.output_path, args.mode, args.dtype)

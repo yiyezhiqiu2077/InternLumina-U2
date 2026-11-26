@@ -45,7 +45,7 @@ if Path(_veomni.__file__).resolve().parent != _VEOMNI_EXPECTED:
         f"PYTHONPATH=<repo>:<repo>/VeOmni."
     )
 
-from veomni.checkpoint import build_checkpointer, ckpt_to_state_dict
+from veomni.checkpoint import build_checkpointer
 from veomni.data import (
     build_dataloader,
     build_iterative_dataset,
@@ -73,9 +73,13 @@ from tasks.dataset import (
 )
 import xllmx.util as util
 import xllmx.util.misc as misc
-import shutil
 
 from models.internluminau2.modeling_internluminau2 import load_balancing_loss_func
+from livemgt.export import export_assets
+from livemgt.dimo.runtime import ShardEMA, build_scheduler, resource_budget
+from livemgt import sft_state
+from livemgt.training_state import (collective_call, collective_next, finite, data_identity, distributed_origin,
+    digest, read_metadata, check_resume, topology, restore_rng)
 from veomni.data.data_collator import (
     CollatePipeline,
     DataCollatorWithPacking,
@@ -104,6 +108,7 @@ TASK_LOSS_NAMES = (
     "t2i",
     "t2i_think",
     "single_edit",
+    "mask_guided_edit",
 )
 TASK_TYPE_TO_LOSS_NAME = {name: name for name in TASK_LOSS_NAMES}
 TASK_LOSS_NAME_TO_ID = {name: idx for idx, name in enumerate(TASK_LOSS_NAMES)}
@@ -132,6 +137,17 @@ class InternLuminaU2ModelArguments(ModelArguments):
 
 @dataclass
 class InternLuminaU2DataArguments(DataArguments):
+    live_mode: str = field(default='native')
+    live_mixture: Dict[str, float] = field(default_factory=lambda:dict(interedit=.9,magicbrush=.05,maskedit=.05))
+    live_resolution: int = field(default=512)
+    live_halo: int = field(default=1)
+    data_version: Optional[str] = field(default=None)
+    atoken_identity: Optional[Dict[str, Any]] = field(default=None)
+
+    live_data_root: Optional[str] = field(default=None)
+    condition_drop_text: float = field(default=0.1)
+    condition_drop_image: float = field(default=0.1)
+    condition_drop_all: float = field(default=0.1)
     data_type: Literal["conversation", "tokenid"] = field(
         default="conversation",
         metadata={"help": "Type of the training data."},
@@ -229,6 +245,28 @@ class InternLuminaU2DataArguments(DataArguments):
 
 @dataclass
 class InternLuminaU2TrainingArguments(TrainingArguments):
+    gradient_accumulation: int = field(default=8)
+    max_steps: Optional[int] = field(default=8000)
+    warmup_updates: Optional[int] = field(default=100)
+    epsilon: float = field(default=1e-8)
+    adamw_fused: bool = field(default=True)
+    adamw_foreach: bool = field(default=False)
+    cpu_offload: bool = field(default=False)
+    ema_decay: float = field(default=.9999)
+    ema_warmup: bool = field(default=True)
+    checkpoint_milestones: List[int] = field(default_factory=list)
+    development_diagnostics: bool = field(default=False)
+
+    def __post_init__(self):
+        if self.micro_batch_size<1 or self.gradient_accumulation<1:raise ValueError('Invalid batch/accumulation settings')
+        if self.global_batch_size is None:
+            parallel = self.tensor_parallel_size*self.pipeline_parallel_size*self.ulysses_parallel_size*self.context_parallel_size
+            self.global_batch_size = self.micro_batch_size*(int(os.environ.get('WORLD_SIZE','1'))//parallel)*self.gradient_accumulation
+        super().__post_init__()
+        self.gradient_accumulation = self.gradient_accumulation_steps
+        if self.cpu_offload and (self.adamw_fused or self.adamw_foreach):
+            raise ValueError('FSDP2 CPU offload requires AdamW fused=false, foreach=false')
+
     beta1: float = field(
         default=0.9,
         metadata={"help": "AdamW optimizer beta1."},
@@ -401,40 +439,6 @@ def _get_sft_param_lr_overrides(
     return overrides or None
 
 
-def _compute_grad_stats(module):
-    """Global grad norm, largest absolute gradient, and which parameter it is in."""
-    total_sq = 0.0
-    max_abs = 0.0
-    worst_name: Optional[str] = None
-
-    for name, p in module.named_parameters():
-        if not p.requires_grad or p.grad is None:
-            continue
-        g = p.grad.detach()
-        # Under FSDP2 / DTensor a local shard can be empty, so take the local
-        # tensor first and test numel() on that.
-        g_local = g
-        to_local = getattr(g_local, "to_local", None)
-        if callable(to_local):
-            try:
-                g_local = to_local()
-            except Exception:
-                g_local = g
-        if g_local.numel() == 0:
-            continue
-        # Global L2 norm.
-        total_sq += float(g_local.float().pow(2).sum().item())
-        # Largest absolute value and the parameter it came from.
-        cur_max = float(g_local.abs().max().item())
-        if cur_max > max_abs:
-            max_abs = cur_max
-            worst_name = name
-
-    global_norm = math.sqrt(total_sq) if total_sq > 0.0 else 0.0
-    return global_norm, max_abs, worst_name
-
-
-
 def _extract_task_types(task_type_value):
     if task_type_value is None:
         return []
@@ -576,42 +580,13 @@ def block_diffusion_mask(b, h, q_idx, kv_idx, block_size=None, n=None):
     # **4. Combine Masks **
     return block_diagonal | offset_block_causal | block_causal
 
-def split_ckpt_str_into_epoch_iter(ckpt_str: str):
-    # divide ckpt directory names into epoch and iter parts
-    parts = ckpt_str.split("-")
-    epoch = int(parts[0].replace("epoch", ""))
-    if len(parts) == 2:
-        iter_part = int(parts[1].replace("global_step_", ""))
-    else:
-        iter_part = None
-    return epoch, iter_part
-
-def remove_early_ckpts(out_dir, max_keep=2):
-
-    if max_keep <= 0:
-        return
-
-    def ckpt_sort_key(s):
-        # divide ckpt directory names into epoch and iter parts
-        epoch, iteration = split_ckpt_str_into_epoch_iter(s)
-        if iteration is None:
-            iteration = float("inf")
-        return epoch, iteration
-
-    existing_checkpoints = [_ for _ in os.listdir(out_dir) if "epoch" in _]
-    existing_checkpoints = sorted(existing_checkpoints, key=ckpt_sort_key, reverse=True)
-
-    for dir_to_remove in existing_checkpoints[max_keep:]:
-        dir_to_remove = os.path.join(out_dir, dir_to_remove)
-        shutil.rmtree(dir_to_remove)
-        logger.info(f"Deleted {dir_to_remove}")
-
-
 def main():
     util.dist.init_distributed_mode()
     args = parse_args(Arguments)
-    # The SFT dataset is a single-source schema; never interpret its YAML as
-    # VeOmni's multisource format.
+    if args.data.live_mode != 'native' and not args.train.enable_mixed_precision:
+        raise ValueError('Formal LiveMGT SFT requires FP32 master parameters with BF16 mixed precision')
+    # U2 YAML describes manifests. LiveMGT mixtures are sampled by EditingDataset
+    # before the official VeOmni packing stage.
     if args.data.datasets_type == "xllmx_sft_multitask":
         args.data.enable_multisource = False
     
@@ -684,10 +659,21 @@ def main():
                 max_text_length=args.data.max_text_length,
                 force_t2i_uncondition=args.data.force_t2i_uncondition,
                 t2i_think_uncondition_mode=args.data.t2i_think_uncondition_mode,
+                live_data_root=args.data.live_data_root,
+                condition_drop_text=args.data.condition_drop_text,
+                condition_drop_image=args.data.condition_drop_image,
+                condition_drop_all=args.data.condition_drop_all,
+                processor_only=args.data.live_mode != 'native',
             )
 
+        if args.data.datasets_type == 'xllmx_sft_multitask' and args.data.live_mode != 'native':
+            from livemgt.sft_data import EditingDataset
+            train_dataset = EditingDataset(args.data.train_path, train_dataset.item_processor,
+                root=args.data.live_data_root, mode=args.data.live_mode, mixture=args.data.live_mixture,
+                seed=args.train.seed, rank=args.train.global_rank, world=args.train.data_parallel_size,
+                halo=args.data.live_halo, resolution=args.data.live_resolution)
         dataset_length = None if not hasattr(train_dataset, "__len__") else len(train_dataset)
-        if args.data.datasets_type in ("mapping", "local", "xllmx_sft_multitask"):
+        if dataset_length is not None and args.data.datasets_type in ("mapping", "local", "xllmx_sft_multitask"):
             dataset_length = dataset_length / args.train.data_parallel_size
         pack_max_seq_len = args.data.dyn_pack_max_seq_len or args.data.max_seq_len
         if pack_max_seq_len != args.data.max_seq_len:
@@ -696,6 +682,8 @@ def main():
                 f"hard max_seq_len remains {args.data.max_seq_len}."
             )
         args.train.compute_train_steps(pack_max_seq_len, args.data.train_size, dataset_length)
+        if args.train.max_steps is not None:
+            args.train._train_steps = args.train.max_steps
 
         # Use packing-only collator to bypass VeOmni's TextSequenceShardCollator
         # which shifts labels (incompatible with block-diffusion multi-codebook labels).
@@ -781,6 +769,30 @@ def main():
     else:
         model_init_from = str(args.model.modified_point_path)
 
+    budget = collective_call(lambda:resource_budget(dict(base=model_init_from),args.train.output_dir,
+        args.train.cpu_offload,phase='sft',local_ranks=int(os.environ.get('LOCAL_WORLD_SIZE','1')),world=args.train.world_size,checkpoint_keep=args.train.ckpt_max_keep))
+    logger.info_rank0(json.dumps(dict(resources=budget)))
+    if args.data.live_mode != 'native':
+        data_id = collective_call(lambda:data_identity(args.data.train_path,args.data.data_version,args.data.atoken_identity))
+    else:
+        data_id = dict(version=args.data.data_version or 'native_multitask',
+                       configuration=digest(args.data.train_path),atoken=args.data.atoken_identity or 'unrecorded_native_tokens')
+    origin = distributed_origin(dict(base=model_init_from),data_id,
+        dict(objective=DATA_OBJECTIVE, precision='fp32_master_bf16_forward' if args.train.enable_mixed_precision else 'bf16_full_state', trainable_policy='full',
+             train={k:v for k,v in asdict(args.train).items() if k in ('lr','beta1','beta2','epsilon','weight_decay',
+                'global_batch_size','micro_batch_size','gradient_accumulation','warmup_updates','lr_decay_style',
+                'moe_balance_loss_weight','image_loss_weight','text_loss_weight','cpu_offload','ema_decay','ema_warmup',
+                'adamw_fused','adamw_foreach','seed','text_embedding_head_lr','image_input_output_lr',
+                'enable_gradient_checkpointing','enable_mixed_precision','enable_full_shard','enable_reentrant',
+                'bsz_warmup_ratio','dyn_bsz_margin','dyn_bsz_buffer_size','dyn_bsz_runtime','rmpad','rmpad_with_pos_ids',
+                'data_parallel_mode','max_grad_norm','optimizer','lr_start','lr_min','lr_warmup_ratio')},
+             data={k:v for k,v in asdict(args.data).items() if k in ('live_mode','live_mixture','live_resolution','live_halo',
+                'max_seq_len','dyn_pack_max_seq_len','condition_drop_text','condition_drop_image','condition_drop_all',
+                'text_block_length','t2i_think_uncondition_mode','max_text_length','noise_range_low','noise_range_high',
+                'vocab_size','num_codebooks','force_t2i_uncondition','drop_last','prefetch_factor')}), 'sft',tokenizer=args.model.tokenizer_path)
+
+    from livemgt.checkpoints import validate_layout
+    validate_layout(model_init_from, packed=True)
     model = build_foundation_model(
         config_path=config_init_from,
         weights_path=model_init_from,
@@ -791,6 +803,7 @@ def main():
         force_use_huggingface=args.model.force_use_huggingface,
     )
     dist.barrier()
+    model.requires_grad_(True)
     model_config = model.config
     # Training requires the PACKED expert layout. model_type is what selects it
     # (LLaDA2MoeSparseMoeBlock._setup_fuse_moe_experts), and getting this wrong
@@ -807,7 +820,7 @@ def main():
             f"stays at its random init. Point model.config_path at "
             f"configs/model_configs/internluminau2_packed/."
         )
-    helper.print_device_mem_info("VRAM usage after building model")
+
     
     
     get_optimizer_pre_hook = getattr(model, "get_optimizer_pre_hook", None)
@@ -822,7 +835,8 @@ def main():
         basic_modules=model._no_split_modules + args.model.basic_modules,
         enable_reentrant=args.train.enable_reentrant,
         enable_forward_prefetch=args.train.enable_forward_prefetch,
-        broadcast_model_weights_from_rank0=args.train.broadcast_model_weights_from_rank0
+        broadcast_model_weights_from_rank0=args.train.broadcast_model_weights_from_rank0,
+        fsdp2_cpu_offload=args.train.cpu_offload,
     )
 
     param_lr_overrides = _get_sft_param_lr_overrides(
@@ -835,42 +849,40 @@ def main():
         lr=args.train.lr,
         betas=(args.train.beta1, args.train.beta2),
         weight_decay=args.train.weight_decay,
-        fused=True,
+        fused=args.train.adamw_fused,
+        foreach=args.train.adamw_foreach,
+        eps=args.train.epsilon,
         optimizer_type=args.train.optimizer,
         no_decay_modules=args.train.no_decay_modules,
         no_decay_params=args.train.no_decay_params,
         param_lr_overrides=param_lr_overrides,
     )
 
-    if getattr(optimizer, "_is_multi_optimizer", False):
-        configured_optimizer_group_lrs = {
-            name: [float(group["lr"]) for group in leaf_optimizer.param_groups]
-            for name, leaf_optimizer in optimizer.optimizers_dict.items()
-        }
-    else:
-        configured_optimizer_group_lrs = {
-            "default": [float(group["lr"]) for group in optimizer.param_groups]
-        }
-
     if get_optimizer_pre_hook is not None:
         optimizer_pre_hook = get_optimizer_pre_hook(model, model_config, args.train.data_parallel_mode)
         optimizer.register_step_pre_hook(optimizer_pre_hook)
 
-    lr_scheduler = build_lr_scheduler(
-        optimizer,
-        train_steps=args.train.train_steps * args.train.num_train_epochs,
-        lr=args.train.lr,
-        lr_min=args.train.lr_min,
-        lr_decay_style=args.train.lr_decay_style,
-        lr_decay_ratio=args.train.lr_decay_ratio,
-        lr_warmup_ratio=args.train.lr_warmup_ratio,
-        lr_start=args.train.lr_start,
-    )
+    if args.train.lr_decay_style == 'constant' and args.train.warmup_updates is not None:
+        lr_scheduler = build_scheduler(optimizer, args.train.warmup_updates)
+    else:
+        lr_scheduler = build_lr_scheduler(
+            optimizer,
+            train_steps=args.train.train_steps * args.train.num_train_epochs,
+            lr=args.train.lr,
+            lr_min=args.train.lr_min,
+            lr_decay_style=args.train.lr_decay_style,
+            lr_decay_ratio=args.train.lr_decay_ratio,
+            lr_warmup_ratio=args.train.lr_warmup_ratio,
+            lr_start=args.train.lr_start,
+        )
+
+    ema = ShardEMA(model, 'cpu', initialize=not bool(args.train.load_checkpoint_path))
 
     if args.train.global_rank == 0:
         # save model_assets before training
         model_assets = [model_config, tokenizer]
         save_model_assets(args.train.model_assets_dir, model_assets)
+        export_assets(args.train.model_assets_dir, model_type=PACKED_MOE_MODEL_TYPE, dtype="float32")
     
     dist.barrier()
 
@@ -888,8 +900,6 @@ def main():
 
     start_epoch, start_step, global_step = 0, 0, 0
     save_checkpoint_path = None
-    # For debug prints when resuming: treat the first step after resume as relative_step=1
-    resume_global_step = 0
     
     
     environ_meter = helper.EnvironMeter(
@@ -904,156 +914,23 @@ def main():
     )
 
     if args.train.load_checkpoint_path:
-        reload_model_path = getattr(args.train, "reload_model_checkpoint_path", None)
-        if reload_model_path:
-            import torch.distributed.checkpoint as _dcp
-            from torch.distributed.checkpoint import FileSystemReader as _FSReader
-            from veomni.checkpoint.checkpointer import OptimizerState as _OptimizerState
-
-            logger.info_rank0(
-                f"Optimizer-only DCP load from {args.train.load_checkpoint_path} "
-                f"(model already initialized from {reload_model_path})"
-            )
-            optim_load_state = {"optimizer": _OptimizerState(model=model, optimizer=optimizer)}
-            _dcp.load(state_dict=optim_load_state, storage_reader=_FSReader(args.train.load_checkpoint_path))
-            logger.info_rank0("Optimizer loaded from DCP successfully!")
-
-            extra_state_dir = os.path.join(args.train.load_checkpoint_path, "extra_state")
-            extra_state_path = os.path.join(extra_state_dir, f"extra_state_rank_{dist.get_rank()}.pt")
-            state = {"extra_state": torch.load(extra_state_path, weights_only=False)}
-        else:
-            state = {"model": model, "optimizer": optimizer, "extra_state": {}}  # cannot be None
-            dcp_process_group = dist.new_group(backend="gloo")
-            Checkpointer.load(
-                args.train.load_checkpoint_path,
-                state,
-                process_group=dcp_process_group,
-            )
-
-        saved_data_objective = str(state["extra_state"].get("data_objective") or DATA_OBJECTIVE)
-        if saved_data_objective != DATA_OBJECTIVE:
-            if args.train.use_same_datasets:
-                raise ValueError(
-                    "Cannot restore dataloader state across data objectives: "
-                    f"checkpoint={saved_data_objective!r}, current={DATA_OBJECTIVE!r}. "
-                    "Set --train.use_same_datasets false to rebuild the data stream."
-                )
-            logger.info_rank0(
-                f"Data objective changed {saved_data_objective!r} -> {DATA_OBJECTIVE!r}; "
-                "dataloader state will not be restored."
-            )
-
-        reset_schedule = getattr(args.train, "resume_reset_lr_schedule", False)
-        if reset_schedule:
-            logger.info_rank0(
-                "resume_reset_lr_schedule=True: keeping optimizer (and model) from checkpoint; "
-                "lr_scheduler stays freshly built (warmup/decay from step 0)."
-            )
-        else:
-            lr_scheduler.load_state_dict(state["extra_state"]["lr_scheduler"])
-        torch.set_rng_state(state["extra_state"]["torch_rng_state"])
-        if getattr(args.train, "resume_use_new_lr", False):
-            leaf_optimizers = (
-                optimizer.optimizers_dict
-                if getattr(optimizer, "_is_multi_optimizer", False)
-                else {"default": optimizer}
-            )
-            for name, leaf_optimizer in leaf_optimizers.items():
-                configured_lrs = configured_optimizer_group_lrs[name]
-                if len(leaf_optimizer.param_groups) != len(configured_lrs):
-                    raise ValueError(
-                        f"Optimizer group count changed for {name!r}: "
-                        f"loaded={len(leaf_optimizer.param_groups)}, configured={len(configured_lrs)}."
-                    )
-                for group, configured_lr in zip(leaf_optimizer.param_groups, configured_lrs):
-                    group["lr"] = configured_lr
-
-            if getattr(lr_scheduler, "_is_multi_lr_scheduler", False):
-                for name, scheduler in lr_scheduler.items():
-                    scheduler.base_lrs = list(configured_optimizer_group_lrs[name])
-                    scheduler._last_lr = list(configured_optimizer_group_lrs[name])
-            else:
-                configured_lrs = configured_optimizer_group_lrs["default"]
-                lr_scheduler.base_lrs = list(configured_lrs)
-                lr_scheduler._last_lr = list(configured_lrs)
-            logger.info_rank0(
-                "Resume with configured optimizer-group lrs: "
-                f"{configured_optimizer_group_lrs} (resume_use_new_lr=True)"
-            )
-        override_step = getattr(args.train, "resume_override_global_step", None)
-        if override_step is not None:
-            global_step = override_step
-            start_epoch = global_step // args.train.train_steps
-            start_step = global_step % args.train.train_steps
-            resume_global_step = global_step
-            if reset_schedule:
-                if getattr(lr_scheduler, "_is_multi_lr_scheduler", False):
-                    for sched in lr_scheduler.values():
-                        sched.last_epoch = override_step
-                        sched._step_count = override_step + 1
-                        for i, lr_val in enumerate(sched.get_lr()):
-                            sched.optimizer.param_groups[i]["lr"] = lr_val
-                        sched._last_lr = [pg["lr"] for pg in sched.optimizer.param_groups]
-                else:
-                    lr_scheduler.last_epoch = override_step
-                    lr_scheduler._step_count = override_step + 1
-                    for i, lr_val in enumerate(lr_scheduler.get_lr()):
-                        optimizer.param_groups[i]["lr"] = lr_val
-                    lr_scheduler._last_lr = [pg["lr"] for pg in optimizer.param_groups]
-                logger.info_rank0(
-                    f"resume_override_global_step={override_step}: lr_scheduler fast-forwarded to step {override_step}, "
-                    f"current lr={optimizer.param_groups[0]['lr']:.6e}"
-                )
-            logger.info_rank0(f"resume_override_global_step={override_step}: overriding global_step to {global_step}")
-        elif reset_schedule:
-            global_step = 0
-            start_epoch = 0
-            start_step = 0
-            resume_global_step = 0
-            logger.info_rank0(
-                "resume_reset_lr_schedule=True: global_step / epoch iteration counters reset to 0 "
-                "(new checkpoint filenames may collide if output_dir matches a previous run)."
-            )
-        else:
-            global_step = state["extra_state"]["global_step"]
-            start_epoch = global_step // args.train.train_steps
-            start_step = global_step % args.train.train_steps
-        if args.train.use_same_datasets:
-            environ_meter.load_state_dict(state["extra_state"]["environ_meter"])
-            train_dataloader.load_state_dict(state["extra_state"]["train_dataloader"])
-
-            if start_step == 0:  # resume at the end of epoch
-                iter(train_dataloader)  # clear resume state and prefetch data
-
-
-        else:
-            # Restart data from index 0 with a derived shuffle seed so we don't
-            # replay the same order as a fresh run (scheme A: seed + ckpt step).
-            ckpt_step = state["extra_state"]["global_step"]
-            data_seed = args.train.seed + ckpt_step
-            sampler = getattr(train_dataloader, "sampler", None)
-            if sampler is None and hasattr(train_dataloader, "_dataloader"):
-                sampler = getattr(train_dataloader._dataloader, "sampler", None)
-            if sampler is not None and hasattr(sampler, "seed"):
-                sampler.seed = data_seed
-                if hasattr(sampler, "yielded"):
-                    sampler.yielded = 0
-                if hasattr(sampler, "next_yielded"):
-                    sampler.next_yielded = None
-                logger.info_rank0(
-                    f"use_same_datasets=False: not restoring dataloader state; "
-                    f"reshuffle with data_seed={data_seed} (seed={args.train.seed} + ckpt_step={ckpt_step})"
-                )
-            else:
-                logger.info_rank0(
-                    f"use_same_datasets=False: not restoring dataloader state; "
-                    f"sampler seed not updated (data_seed={data_seed}). "
-                    f"If using an iterable dataset, change train.seed to reshuffle."
-                )
-        dist.barrier()
-        # gc.collect()
-        logger.info_rank0(f"Load distributed checkpoint from {args.train.load_checkpoint_path} successfully!")
-        resume_global_step = global_step
+        if args.train.resume_reset_lr_schedule or args.train.resume_use_new_lr or not args.train.use_same_datasets or reload_model_path:
+            raise ValueError('Exact resume restores model, optimizer, schedule and sampler; use exported initialization weights for new semantics')
+        resume_root, resume_meta = collective_call(lambda:read_metadata(args.train.load_checkpoint_path))
+        check_resume(resume_meta,origin,topology(args.train.expert_parallel_size,args.data.num_workers),'sft')
+        state = dict(model=model,optimizer=optimizer,extra_state={})
+        Checkpointer.load(str(resume_root/'sft'),state,process_group=dist.new_group(backend='gloo'))
+        saved = state['extra_state']
+        if saved['data_objective'] != DATA_OBJECTIVE:raise ValueError('SFT data objective differs')
+        lr_scheduler.load_state_dict(saved['lr_scheduler'])
+        global_step = saved['global_step']
+        start_epoch,start_step = divmod(global_step,args.train.train_steps)
+        train_dataloader.load_state_dict(saved['train_dataloader'])
+        environ_meter.load_state_dict(saved['environ_meter'])
+        ema.load_state_dict(saved['ema'])
+        restore_rng(saved['rng'])
+        del state, saved
+        logger.info_rank0(f'Resumed complete SFT checkpoint at update {global_step}')
     # Build block diffusion attention mask
     if args.train.block_diffusion_mode:
         bd_attn_full_len = args.data.max_seq_len * 2
@@ -1114,14 +991,13 @@ def main():
             metric_logger.add_meter("lr", misc.SmoothedValue(window_size=1, fmt="{value:.6f}"))
             
         for _ in range(start_step, args.train.train_steps):
-            global_step += 1
-
             try:
-                micro_batches: List[Dict[str, Any]] = next(data_iterator)
+                micro_batches: List[Dict[str, Any]] = collective_next(data_iterator)
             except StopIteration:
                 logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.drop_last}")
                 break
 
+            update_step = global_step + 1
             total_loss = 0
             total_loss_img_sum = 0.0
             total_loss_text_sum = 0.0
@@ -1137,7 +1013,6 @@ def main():
             total_moe_loss_raw = 0.0
             task_loss_sums = {name: 0.0 for name in TASK_LOSS_NAMES}
             task_loss_counts = {name: 0.0 for name in TASK_LOSS_NAMES}
-            synchronize()
             start_time = time.time()
             _pack_max = args.data.dyn_pack_max_seq_len or args.data.max_seq_len
             _token_micro_budget = int(args.train.micro_batch_size) * int(_pack_max)
@@ -1161,21 +1036,7 @@ def main():
                 dist.all_reduce(_len_state, op=dist.ReduceOp.MAX)
             _global_max_len = int(_len_state.item())
             if _global_max_len > _max_packed_len_cfg:
-                if args.train.global_rank == 0:
-                    logger.warning(
-                        f"[BATCH-SKIP step={global_step}] global_max_seq_len={_global_max_len} "
-                        f"> max_packed_len={_max_packed_len_cfg} "
-                        f"(max_seq_len={args.data.max_seq_len}, micro_batch_size={args.train.micro_batch_size}, "
-                        f"pack_max={_pack_max}); types={[mb.get('type') for mb in micro_batches]}; "
-                        "skipping whole step"
-                    )
-                for _mb in micro_batches:
-                    for _k in list(_mb.keys()):
-                        if isinstance(_mb[_k], torch.Tensor):
-                            _mb[_k] = None
-                if hasattr(torch.cuda, "empty_cache"):
-                    torch.cuda.empty_cache()
-                continue
+                raise ValueError(f'Packed length {_global_max_len} exceeds budget {_max_packed_len_cfg}')
 
             # ================================================================
             # Pre-pass for global token weighting. Compute each micro-batch's
@@ -1240,9 +1101,9 @@ def main():
                     _DUMP_SLOTS = 8
                     _dump_dir = os.path.join(args.train.output_dir, "batch_dump", f"rank{args.train.global_rank}")
                     os.makedirs(_dump_dir, exist_ok=True)
-                    _dump_path = os.path.join(_dump_dir, f"slot{global_step % _DUMP_SLOTS}.pt")
+                    _dump_path = os.path.join(_dump_dir, f"slot{update_step % _DUMP_SLOTS}.pt")
                     _dump_payload = {
-                        "step": global_step,
+                        "step": update_step,
                         "rank": args.train.global_rank,
                         "local_rank": args.train.local_rank,
                         "tensors": {k: v.detach().cpu() for k, v in micro_batch.items() if isinstance(v, torch.Tensor)},
@@ -1250,62 +1111,60 @@ def main():
                     }
                     torch.save(_dump_payload, _dump_path)
                     del _dump_payload
-                # ---- Sanity check: input_ids & labels within valid range ----
-                _input_ids = micro_batch["input_ids"]           # [B, S, C] or [S, C] (packing)
-                _labels = micro_batch["labels"]                 # [B, S], [B, S, C], [S], or [S, C]
-                _type_pos = micro_batch.get("type_position_ids")
-                # Normalize to 3D [B, S, C] for uniform checking
-                _ids3 = _input_ids if _input_ids.dim() == 3 else _input_ids.unsqueeze(0)
-                _tp2 = _type_pos if _type_pos is not None and _type_pos.dim() == 2 else (
-                    _type_pos.unsqueeze(0) if _type_pos is not None else None)
-                if _tp2 is not None:
-                    _img_mask = (_tp2 == 2) | (_tp2 == 4)
-                    _text_mask = ~_img_mask
-                    if _text_mask.any():
-                        _text_ids = _ids3[:, :, 0][_text_mask]
-                        _tmax = _text_ids.max().item()
-                        _tmin = _text_ids.min().item()
-                        assert 0 <= _tmin and _tmax < 157184, \
-                            f"[step={global_step}] text input_ids OOB: min={_tmin}, max={_tmax}, expected [0, 157184)"
-                    if _img_mask.any():
-                        _img_ids = _ids3[_img_mask.unsqueeze(-1).expand_as(_ids3)].view(-1, _ids3.size(-1))
-                        _imax = _img_ids.max().item()
-                        _imin = _img_ids.min().item()
-                        assert 0 <= _imin and _imax < 5010, \
-                            f"[step={global_step}] img input_ids OOB: min={_imin}, max={_imax}, expected [0, 5010)"
-                # labels check
-                _lbl = _labels
-                if _lbl.dim() == 1:
-                    _lbl = _lbl.unsqueeze(0).unsqueeze(-1)
-                elif _lbl.dim() == 2:
-                    if _lbl.size(-1) == args.data.num_codebooks:
-                        _lbl = _lbl.unsqueeze(0)
-                    else:
-                        _lbl = _lbl.unsqueeze(-1)
-                if _tp2 is not None:
-                    _img_label_mask = (_tp2 == 4)
-                    if _img_label_mask.any():
-                        _img_labs = _lbl[_img_label_mask.unsqueeze(-1).expand_as(_lbl)].view(-1)
-                        _valid = _img_labs[_img_labs != -100]
-                        if _valid.numel() > 0:
-                            _ilmax = _valid.max().item()
-                            _ilmin = _valid.min().item()
-                            assert 0 <= _ilmin and _ilmax < 4096, \
-                                f"[step={global_step}] img labels OOB: min={_ilmin}, max={_ilmax}, expected [0, 4096)"
-                    _text_label_mask = (_tp2 == 3)
-                    if _text_label_mask.any():
-                        _text_labs = _lbl[_text_label_mask.unsqueeze(-1).expand_as(_lbl)].view(-1, _lbl.size(-1))[:, 0]
-                        _valid_t = _text_labs[_text_labs != -100]
-                        if _valid_t.numel() > 0:
-                            _tlmax = _valid_t.max().item()
-                            _tlmin = _valid_t.min().item()
-                            assert 0 <= _tlmin and _tlmax < 157184, \
-                                f"[step={global_step}] text labels OOB: min={_tlmin}, max={_tlmax}, expected [0, 157184)"
-                del _input_ids, _labels, _type_pos, _ids3, _tp2, _lbl
+                if args.train.development_diagnostics:
+                    # ---- Sanity check: input_ids & labels within valid range ----
+                    _input_ids = micro_batch["input_ids"]           # [B, S, C] or [S, C] (packing)
+                    _labels = micro_batch["labels"]                 # [B, S], [B, S, C], [S], or [S, C]
+                    _type_pos = micro_batch.get("type_position_ids")
+                    # Normalize to 3D [B, S, C] for uniform checking
+                    _ids3 = _input_ids if _input_ids.dim() == 3 else _input_ids.unsqueeze(0)
+                    _tp2 = _type_pos if _type_pos is not None and _type_pos.dim() == 2 else (
+                        _type_pos.unsqueeze(0) if _type_pos is not None else None)
+                    if _tp2 is not None:
+                        _img_mask = (_tp2 == 2) | (_tp2 == 4)
+                        _text_mask = ~_img_mask
+                        if _text_mask.any():
+                            _text_ids = _ids3[:, :, 0][_text_mask]
+                            _tmax = _text_ids.max().item()
+                            _tmin = _text_ids.min().item()
+                            assert 0 <= _tmin and _tmax < 157184, \
+                                f"[step={update_step}] text input_ids OOB: min={_tmin}, max={_tmax}, expected [0, 157184)"
+                        if _img_mask.any():
+                            _img_ids = _ids3[_img_mask.unsqueeze(-1).expand_as(_ids3)].view(-1, _ids3.size(-1))
+                            _imax = _img_ids.max().item()
+                            _imin = _img_ids.min().item()
+                            assert 0 <= _imin and _imax < 5010, \
+                                f"[step={update_step}] img input_ids OOB: min={_imin}, max={_imax}, expected [0, 5010)"
+                    # labels check
+                    _lbl = _labels
+                    if _lbl.dim() == 1:
+                        _lbl = _lbl.unsqueeze(0).unsqueeze(-1)
+                    elif _lbl.dim() == 2:
+                        if _lbl.size(-1) == args.data.num_codebooks:
+                            _lbl = _lbl.unsqueeze(0)
+                        else:
+                            _lbl = _lbl.unsqueeze(-1)
+                    if _tp2 is not None:
+                        _img_label_mask = (_tp2 == 4)
+                        if _img_label_mask.any():
+                            _img_labs = _lbl[_img_label_mask.unsqueeze(-1).expand_as(_lbl)].view(-1)
+                            _valid = _img_labs[_img_labs != -100]
+                            if _valid.numel() > 0:
+                                _ilmax = _valid.max().item()
+                                _ilmin = _valid.min().item()
+                                assert 0 <= _ilmin and _ilmax < 4096, \
+                                    f"[step={update_step}] img labels OOB: min={_ilmin}, max={_ilmax}, expected [0, 4096)"
+                        _text_label_mask = (_tp2 == 3)
+                        if _text_label_mask.any():
+                            _text_labs = _lbl[_text_label_mask.unsqueeze(-1).expand_as(_lbl)].view(-1, _lbl.size(-1))[:, 0]
+                            _valid_t = _text_labs[_text_labs != -100]
+                            if _valid_t.numel() > 0:
+                                _tlmax = _valid_t.max().item()
+                                _tlmin = _valid_t.min().item()
+                                assert 0 <= _tlmin and _tlmax < 157184, \
+                                    f"[step={update_step}] text labels OOB: min={_tlmin}, max={_tlmax}, expected [0, 157184)"
+                    del _input_ids, _labels, _type_pos, _ids3, _tp2, _lbl
 
-                if global_step == 1:
-                    # Dump one example to the log so a bad batch shape is visible at step 1.
-                    helper.print_example(micro_batch, rank=args.train.local_rank, print_tensor=False)
                 if args.train.block_diffusion_mode:
                     noisy_input_ids = micro_batch["noisy_input_ids"]
                     clean_input_ids = micro_batch["input_ids"]
@@ -1486,37 +1345,9 @@ def main():
 
                     # ---- MoE balance loss ----
                     moe_loss = 0.0
-                    if router_outputs is not None:
-                        num_experts = getattr(model.config, "num_experts", 0)
-                        if num_experts > 0:
-                            # Decide first, so the .item() calls below are skipped
-                            # when nothing will be logged.
-                            relative_step = global_step - resume_global_step
-                            need_debug = (relative_step <= 3 or (global_step % 1000 == 1))
-                            
-                            if need_debug:
-                                # Collect per-layer values only when logging.
-                                moe_losses_per_layer = []
-                                for router_logits, topk_idx in router_outputs:
-                                    layer_moe_loss = load_balancing_loss_func(router_logits, num_experts, topk_idx)
-                                    moe_losses_per_layer.append(layer_moe_loss.item())
-                                    moe_loss += layer_moe_loss
-                                moe_loss = moe_loss / len(router_outputs)
-                                
-                                moe_loss_raw = moe_loss.item()
-                                logger.info_rank0(
-                                    f"[rank={args.train.local_rank}] MoE Debug: "
-                                    f"num_experts={num_experts}, "
-                                    f"moe_layers={len(router_outputs)}, "
-                                    f"moe_loss(mean)={moe_loss_raw:.4f}, "
-                                    f"per_layer={[f'{x:.4f}' for x in moe_losses_per_layer[:5]]}..."
-                                )
-                            else:
-                                # Steady state: accumulate moe_loss only.
-                                for router_logits, topk_idx in router_outputs:
-                                    layer_moe_loss = load_balancing_loss_func(router_logits, num_experts, topk_idx)
-                                    moe_loss += layer_moe_loss
-                                moe_loss = moe_loss / len(router_outputs)
+                    if router_outputs is not None and model.config.num_experts > 0:
+                        moe_loss = sum(load_balancing_loss_func(scores, model.config.num_experts, indices)
+                                       for scores, indices in router_outputs) / len(router_outputs)
                     image_loss_weighted = loss_img_sum_normalized * args.train.image_loss_weight
                     text_loss_weighted = loss_text_sum * args.train.text_loss_weight
                     total_loss_sum = image_loss_weighted + text_loss_weighted
@@ -1530,21 +1361,7 @@ def main():
                     # count and dividing by G_local sums to Σloss / Σtokens.
                     _tok_w = _mb_token_counts[_mb_idx] / _G_local
                     loss = (mean_loss_main + moe_loss * args.train.moe_balance_loss_weight) * _tok_w + dummy
-                    if global_step <= 100 and not torch.isfinite(loss.detach()).all().item():
-                        _moe_loss_val = (
-                            moe_loss.detach().float().item()
-                            if isinstance(moe_loss, torch.Tensor) else float(moe_loss)
-                        )
-                        logger.info_rank0(
-                            f"[NaN-GUARD step={global_step}] non-finite loss before backward: "
-                            f"loss={loss.detach().float().item()}, "
-                            f"mean_loss_main={mean_loss_main.detach().float().item()}, "
-                            f"moe_loss={_moe_loss_val}, "
-                            f"dummy={dummy.detach().float().item()}, "
-                            f"total_count={total_count.detach().float().item()}, "
-                            f"num_valid_img_norm={num_valid_img_normalized.detach().float().item()}, "
-                            f"num_valid_text={num_valid_text.detach().float().item()}"
-                        )
+                    finite(loss.detach(), 'SFT loss')
 
                 del logits_img, logits_text
                 if router_outputs is not None:
@@ -1553,45 +1370,6 @@ def main():
 
                 with model_bwd_context:
                     loss.backward()
-
-                # ================================================================
-                # 5. Gradient check: inspect the raw grad norm before clipping.
-                # ================================================================
-                raw_grad_norm, max_grad_val, worst_param = _compute_grad_stats(model)
-                relative_step = global_step - resume_global_step
-                need_grad_debug = (
-                    relative_step <= 5
-                    or (relative_step % 100 == 0)
-                    or not math.isfinite(raw_grad_norm)
-                    or raw_grad_norm > 1e4
-                )
-                if need_grad_debug:
-                    logger.info_rank0(
-                        f"[DEBUG step={global_step}] raw_grad_norm={raw_grad_norm:.4e}, "
-                        f"max_grad_val={max_grad_val:.4e}, worst_param={worst_param}"
-                    )
-                    if not math.isfinite(raw_grad_norm):
-                        # Report the first gradient tensor that is not finite.
-                        for name, p in model.named_parameters():
-                            if p.grad is None:
-                                continue
-                            g = p.grad.detach()
-                            g_local = g
-                            to_local = getattr(g_local, "to_local", None)
-                            if callable(to_local):
-                                try:
-                                    g_local = to_local()
-                                except Exception:
-                                    g_local = g
-                            if g_local.numel() == 0:
-                                continue
-                            if torch.isinf(g_local).any() or torch.isnan(g_local).any():
-                                g_abs_max = float(g_local.abs().max().item())
-                                logger.info_rank0(
-                                    f"[DEBUG step={global_step}] detected NaN/Inf in grad of {name}, "
-                                    f"grad_abs_max={g_abs_max:.4e}"
-                                )
-                                break
 
                 total_loss += loss.item()
                 # Accumulate raw loss sums and valid-token counts; the global
@@ -1609,15 +1387,8 @@ def main():
 
                 del micro_batch
 
-                # ================================================================
-                # 6. sync + FSDP2-safe grad fix
-                # ================================================================
-            synchronize()   # dist.barrier()
+            if hasattr(model, 'reshard'): model.reshard()
 
-
-                # ================================================================
-                # 7. clip grad
-                # ================================================================
             if hasattr(model, "clip_grad_norm_"):
                 _gn = model.clip_grad_norm_(args.train.max_grad_norm)
                 grad_norm = _gn.item() if hasattr(_gn, "item") else float(_gn)
@@ -1625,16 +1396,12 @@ def main():
                 grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.train.max_grad_norm)
 
             _gn_val = grad_norm.full_tensor().item() if hasattr(grad_norm, "full_tensor") else float(grad_norm)
-            if not math.isfinite(_gn_val):
-                logger.info_rank0(
-                    f"[NaN-GUARD step={global_step}] grad_norm={_gn_val}, "
-                    f"skipping optimizer.step() to protect weights"
-                )
-                optimizer.zero_grad()
-            else:
-                lr_scheduler.step()
-                optimizer.step()
-                optimizer.zero_grad()
+            finite(_gn_val, 'SFT gradient norm')
+            optimizer.step()
+            global_step = update_step
+            lr_scheduler.step()
+            optimizer.zero_grad()
+            ema.update(model, args.train.ema_decay, global_step-1, args.train.ema_warmup)
             if hasattr(grad_norm, "full_tensor"):
                 grad_norm = grad_norm.full_tensor().item()
 
@@ -1679,13 +1446,12 @@ def main():
                 name: (task_loss_sums[name] / task_loss_counts[name] if task_loss_counts[name] > 0 else 0.0)
                 for name in TASK_LOSS_NAMES
             }
-            synchronize()
             delta_time = time.time() - start_time
             lr = max(lr_scheduler.get_last_lr())
 
             train_metrics = environ_meter.step(delta_time, global_step=global_step)
 
-            samples_per_second = args.train.global_batch_size / delta_time
+            packed_budgets_per_second = args.train.global_batch_size / delta_time
             tokens_per_second_m = train_metrics.get("tokens_per_second(M)", 0.0)
             task_loss_postfix = ", ".join(
                 f"{name}: {task_loss_means[name]:.2f}"
@@ -1693,7 +1459,7 @@ def main():
                 if task_loss_counts[name] > 0
             )
             data_loader_tqdm.set_postfix_str(
-                f"loss: {total_loss:.2f}, grad_norm: {grad_norm:.2f}, lr: {lr:.2e}, samples/s: {samples_per_second:.2f}, "
+                f"loss: {total_loss:.2f}, grad_norm: {grad_norm:.2f}, lr: {lr:.2e}, packed_budgets/s: {packed_budgets_per_second:.2f}, "
                 f"tokens/s: {tokens_per_second_m:.2f}M, "
                 f"loss_img: {total_loss_img_sum:.2f}, loss_text: {total_loss_text_sum:.2f}, "
                 f"image_acc: {image_acc:.4f}, text_acc: {text_acc:.4f}, "
@@ -1724,69 +1490,19 @@ def main():
                     profiler.stop()
 
             if args.train.save_steps and global_step % args.train.save_steps == 0:
-                helper.empty_cache()
-                save_checkpoint_path = os.path.join(args.train.save_checkpoint_path, f"epoch{epoch}-global_step_{global_step}")
-                state = {
-                    "model": model,
-                    "optimizer": optimizer,
-                    "extra_state": {
-                        "global_step": global_step,
-                        "lr_scheduler": lr_scheduler.state_dict(),
-                        "train_dataloader": train_dataloader.state_dict(),
-                        "environ_meter": environ_meter.state_dict(),
-                        "torch_rng_state": torch.get_rng_state(),
-                        "data_objective": DATA_OBJECTIVE,
-                    },
-                }
-                Checkpointer.save(save_checkpoint_path, state)
-                dist.barrier()
-                if args.train.global_rank == 0 and save_checkpoint_path is not None:
-                    if args.train.save_hf_weights:
-                        hf_weights_path = os.path.join(save_checkpoint_path, "hf_ckpt")
-                        model_state_dict = ckpt_to_state_dict(
-                            save_checkpoint_path=save_checkpoint_path,
-                            output_dir=args.train.output_dir,
-                            ckpt_manager=args.train.ckpt_manager,
-                        )
-                        save_model_weights(hf_weights_path, model_state_dict, model_assets=model_assets)
-                        logger.info_rank0(f"Huggingface checkpoint saved at {hf_weights_path} successfully!")
-                    remove_early_ckpts(args.train.save_checkpoint_path, max_keep=args.train.ckpt_max_keep)
-                dist.barrier()
-                logger.info_rank0(f"Distributed checkpoint saved at {save_checkpoint_path} successfully!")
-
+                path = os.path.join(args.train.save_checkpoint_path, f'checkpoint-{global_step}')
+                sft_state.save(path,model,optimizer,lr_scheduler,ema,train_dataloader,environ_meter,
+                               global_step,args,origin,final=args.train.max_steps == global_step)
+            if args.train.max_steps is not None and global_step >= args.train.max_steps:
+                break
         data_loader_tqdm.close()
         start_step = 0
-        helper.print_device_mem_info(f"VRAM usage after epoch {epoch + 1}")
-        if args.train.save_epochs and (epoch + 1) % args.train.save_epochs == 0:
-            helper.empty_cache()
-            save_checkpoint_path = os.path.join(args.train.save_checkpoint_path, f"epoch{epoch}-global_step_{global_step}")
-            state = {
-                "model": model,
-                "optimizer": optimizer,
-                "extra_state": {
-                    "global_step": global_step,
-                    "lr_scheduler": lr_scheduler.state_dict(),
-                    "train_dataloader": train_dataloader.state_dict(),
-                    "environ_meter": environ_meter.state_dict(),
-                    "torch_rng_state": torch.get_rng_state(),
-                    "data_objective": DATA_OBJECTIVE,
-                },
-            }
-            Checkpointer.save(save_checkpoint_path, state)
-            dist.barrier()
-            if args.train.global_rank == 0 and save_checkpoint_path is not None:
-                if args.train.save_hf_weights:
-                    hf_weights_path = os.path.join(save_checkpoint_path, "hf_ckpt")
-                    model_state_dict = ckpt_to_state_dict(
-                        save_checkpoint_path=save_checkpoint_path,
-                        output_dir=args.train.output_dir,
-                        ckpt_manager=args.train.ckpt_manager,
-                    )
-                    save_model_weights(hf_weights_path, model_state_dict, model_assets=model_assets)
-                    logger.info_rank0(f"Huggingface checkpoint saved at {hf_weights_path} successfully!")
-                remove_early_ckpts(args.train.save_checkpoint_path, max_keep=args.train.ckpt_max_keep)
-            dist.barrier()
-            logger.info_rank0(f"Distributed checkpoint saved at {save_checkpoint_path} successfully!")
+        if args.train.max_steps is not None and global_step >= args.train.max_steps:
+            break
+    path = os.path.join(args.train.save_checkpoint_path, f'checkpoint-{global_step}')
+    if global_step > 0 and not Path(path).exists():
+        sft_state.save(path,model,optimizer,lr_scheduler,ema,train_dataloader,environ_meter,
+                       global_step,args,origin,final=True)
 
     synchronize()
     # release memory
@@ -1795,12 +1511,14 @@ def main():
         tb_writer.close()
         logger.info_rank0("TensorBoard writer closed")
     helper.empty_cache()
-    # HF weights are exported at each save point when train.save_hf_weights is
-    # set (see the periodic and epoch-end branches above), so there is nothing
-    # left to write here.
     dist.barrier()
     dist.destroy_process_group()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        os._exit(1)

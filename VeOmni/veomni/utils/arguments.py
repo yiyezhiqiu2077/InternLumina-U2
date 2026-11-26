@@ -527,7 +527,7 @@ class TrainingArguments:
     )
     max_steps: Optional[int] = field(
         default=None,
-        metadata={"help": "Max training steps per epoch. (for debug)"},
+        metadata={"help": "Maximum optimizer updates per epoch."},
     )
 
     def __post_init__(self):
@@ -686,7 +686,7 @@ class TrainingArguments:
     @property
     def train_steps(self) -> int:
         if self.max_steps is not None and self._train_steps >= self.max_steps:
-            logger.warning_once(f"Set train_steps to {self.max_steps}. It should be for debug purpose only.")
+            logger.warning_once(f"Use max_steps={self.max_steps} optimizer updates.")
             return self.max_steps
 
         if self._train_steps == -1:
@@ -843,7 +843,7 @@ def parse_args(rootclass: T) -> T:
 
             elif isclass(origin_type) and issubclass(origin_type, list):
                 parser_kwargs["type"] = attr_type.__args__[0]
-                parser_kwargs["nargs"] = "+"
+                parser_kwargs["nargs"] = "*"
                 if attr.default_factory is not MISSING:
                     parser_kwargs["default"] = attr.default_factory()
                 elif attr.default is MISSING:
@@ -853,7 +853,7 @@ def parse_args(rootclass: T) -> T:
                 parser_kwargs["type"] = str  # parse dict inputs with json string
                 dict_fields.add(f"{base}.{attr.name}")
                 if attr.default_factory is not MISSING:
-                    parser_kwargs["default"] = str(attr.default_factory())
+                    parser_kwargs["default"] = json.dumps(attr.default_factory())
                 elif attr.default is MISSING:
                     parser_kwargs["required"] = True
 
@@ -901,7 +901,7 @@ def parse_args(rootclass: T) -> T:
 
     parse_result = defaultdict(dict)
     for key, value in vars(args).items():
-        if key in dict_fields:
+        if key in dict_fields and value is not None:
             if isinstance(value, str) and value.startswith("{"):
                 value = _convert_str_dict(json.loads(value))
             else:

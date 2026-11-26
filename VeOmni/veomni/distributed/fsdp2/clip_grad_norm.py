@@ -34,7 +34,7 @@ def clip_grad_norm(
     except Exception:
         world_size = 1
 
-    if world_size == 1:
+    if world_size == 1 and not any(p.device.type == "cpu" for p in model.parameters()):
         # Default path (single-rank)
         return torch.nn.utils.clip_grad_norm_(
             model.parameters(),
@@ -88,7 +88,7 @@ def ep_fsdp2_clip_grad_norm(
         scale = 1.0 / float(ps.ep_size)
         for q in ep_params:
             if q.grad is not None:
-                q.grad.detach().mul_(scale)
+                (q.grad.to_local() if isinstance(q.grad, DTensor) else q.grad).detach().mul_(scale)
 
     # Compute and reduce non-EP
     non_ep_total = _fsdp2_reduce_group(
@@ -110,8 +110,8 @@ def ep_fsdp2_clip_grad_norm(
         total_norm = (non_ep_total + ep_total) ** (1.0 / float(norm_type))
 
     # Apply the same clip coefficient to both groups
-    torch.nn.utils.clip_grads_with_norm_(ep_params, max_norm, total_norm, foreach=foreach)
-    torch.nn.utils.clip_grads_with_norm_(non_ep_params, max_norm, total_norm, foreach=foreach)
+    _clip_with_norm(ep_params, max_norm, total_norm, foreach)
+    _clip_with_norm(non_ep_params, max_norm, total_norm, foreach)
 
     return total_norm
 
@@ -176,6 +176,8 @@ def _fsdp2_reduce_group(
         val = _local_max(params)
         for _, group in reduce_groups:
             if group is not None:
+                if dist.get_backend(group) == "nccl" and val.device.type == "cpu":
+                    val = val.cuda()
                 dist.all_reduce(val, op=dist.ReduceOp.MAX, group=group)
         return val
     else:
@@ -183,6 +185,8 @@ def _fsdp2_reduce_group(
         val = _local_pth_sum(params, p)
         for _, group in reduce_groups:
             if group is not None:
+                if dist.get_backend(group) == "nccl" and val.device.type == "cpu":
+                    val = val.cuda()
                 dist.all_reduce(val, op=dist.ReduceOp.SUM, group=group)
         return val
 
@@ -201,5 +205,15 @@ def _fsdp2_reduce_and_clip(
         total_p = _fsdp2_reduce_group(params, norm_type, reduce_groups)
         total_norm = total_p ** (1.0 / float(norm_type))
 
-    torch.nn.utils.clip_grads_with_norm_(params, max_norm, total_norm, foreach=foreach)
+    _clip_with_norm(params, max_norm, total_norm, foreach)
     return total_norm
+
+
+@torch.no_grad()
+def _clip_with_norm(params, max_norm, total_norm, foreach):
+    if not any(p.device.type == "cpu" for p in params):
+        return torch.nn.utils.clip_grads_with_norm_(params, max_norm, total_norm, foreach=foreach)
+    coefficient = (max_norm / (total_norm + 1e-6)).clamp(max=1)
+    for p in params:
+        grad = p.grad.to_local() if isinstance(p.grad, DTensor) else p.grad
+        grad.mul_(coefficient.to(grad.device))

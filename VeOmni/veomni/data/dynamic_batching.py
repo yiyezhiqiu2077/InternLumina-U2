@@ -55,6 +55,7 @@ class DynamicBatchSizeDataLoader:
         self.dataloader_item_buffer = deque()
         self.item_buffer = deque()
         self.step = 0
+        self.needs_item = False
         self._collate_fn = collate_fn
         self._dataloader = dataloader
         self._drop_last = drop_last
@@ -93,14 +94,17 @@ class DynamicBatchSizeDataLoader:
             if self._length and self.step >= self._length:
                 return
 
-            if self.batching_strategy.is_full_filled():
+            if not self.needs_item and self.batching_strategy.is_full_filled():
                 micro_batch = self.batching_strategy.get_micro_batch(self.step)
                 if self._collate_fn:
                     micro_batch = self._collate_fn(micro_batch)
                 batch.append(micro_batch)
                 if len(batch) == self.num_micro_batch:
-                    yield batch
+                    # Save the continuation before yielding. A restored generator
+                    # must fetch the same next input item before repacking.
                     self.step += 1
+                    self.needs_item = True
+                    yield batch
                     batch = []
 
             try:
@@ -141,6 +145,7 @@ class DynamicBatchSizeDataLoader:
 
             for item in processing_item:
                 self.batching_strategy.put_item(item)
+            self.needs_item = False
 
     def state_dict(self):
         # save state

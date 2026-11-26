@@ -144,14 +144,21 @@ class ModelState(Stateful):
         assert device_mesh.ndim == 2, f"global_mesh.ndim must be 2, got {device_mesh.ndim}"
         ep_mesh = device_mesh["ep"]
 
-        if orgin_tensor.__class__.__name__ == "DTensor":
-            # EP+FSDP2
-            dtensor = DTensor.from_local(
-                orgin_tensor._local_tensor, device_mesh=device_mesh, placements=[Shard(0), Shard(1)]
-            )
-        elif orgin_tensor.__class__.__name__ == "Tensor":
-            # If there is no FSDP
-            dtensor = DTensor.from_local(orgin_tensor, device_mesh=ep_mesh, placements=[Shard(0)])
+        from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
+        from torch._prims_common import make_contiguous_strides_for
+        # from_local() moves CPU shards onto a CUDA mesh. DCP needs the native
+        # CPUOffloadPolicy storage and global EP metadata, without that copy.
+        if isinstance(orgin_tensor, DTensor):
+            local = orgin_tensor.to_local()
+            shape = (orgin_tensor.shape[0] * ep_mesh.size(), *orgin_tensor.shape[1:])
+            mesh, placements = device_mesh, (Shard(0), Shard(1))
+        else:
+            local = orgin_tensor
+            shape = (local.shape[0] * ep_mesh.size(), *local.shape[1:])
+            mesh, placements = ep_mesh, (Shard(0),)
+        spec = DTensorSpec(mesh, placements, tensor_meta=TensorMeta(
+            torch.Size(shape), make_contiguous_strides_for(shape), local.dtype))
+        dtensor = DTensor(local, spec, requires_grad=False)
 
         return dtensor
 
@@ -163,9 +170,13 @@ class ModelState(Stateful):
         ep_fsdp_mesh = device_mesh["ep_fsdp"]
 
         if len(loaded_tensor.placements) == 2:
-            tensor_to_put = DTensor.from_local(
-                loaded_tensor._local_tensor, device_mesh=ep_fsdp_mesh, placements=[Shard(1)]
-            )
+            from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
+            from torch._prims_common import make_contiguous_strides_for
+            shape = (loaded_tensor.shape[0] // device_mesh['ep'].size(), *loaded_tensor.shape[1:])
+            spec = DTensorSpec(ep_fsdp_mesh, (Shard(1),), tensor_meta=TensorMeta(
+                torch.Size(shape), make_contiguous_strides_for(shape), loaded_tensor.dtype))
+            tensor_to_put = DTensor(loaded_tensor.to_local(), spec, requires_grad=False)
+
         elif len(loaded_tensor.placements) == 1:
             tensor_to_put = loaded_tensor.to_local()
         else:
@@ -192,7 +203,18 @@ class OptimizerState(Stateful):
         # MultiOptimizer is only used for EP+FSDP2 case for now,
         # and it knows how to produce a merged, flattened dict already
         if getattr(self.optimizer, "_is_multi_optimizer", False):
-            return self.optimizer.state_dict()
+            state = self.optimizer.state_dict()
+            model_state = ModelState(self.model)
+            # Adam moments need the same global EP axis as model parameters;
+            # otherwise different EP ranks overwrite identical logical offsets.
+            if model_state.should_ep_aware:
+                for fqn, spec in model_state.ep_fqn2spec_info.items():
+                    if not isinstance(spec.placement, Shard): continue
+                    for name in ('exp_avg', 'exp_avg_sq', 'max_exp_avg_sq'):
+                        key = f'state.{fqn}.{name}'
+                        if key in state:
+                            state[key] = model_state._restore_ep_dim(state[key], spec.ep_fsdp_mesh)
+            return state
 
         # Single torch optimizer
         sd = get_optimizer_state_dict(model=self.model, optimizers=self.optimizer)
@@ -203,6 +225,15 @@ class OptimizerState(Stateful):
 
         # Delegate to MultiOptimizer (it will split/filter correctly)
         if getattr(self.optimizer, "_is_multi_optimizer", False):
+            model_state = ModelState(self.model)
+            if model_state.should_ep_aware:
+                optim_state = dict(optim_state)
+                for fqn, spec in model_state.ep_fqn2spec_info.items():
+                    if not isinstance(spec.placement, Shard): continue
+                    for name in ('exp_avg', 'exp_avg_sq', 'max_exp_avg_sq'):
+                        key = f'state.{fqn}.{name}'
+                        if key in optim_state:
+                            optim_state[key] = model_state._drop_ep_dim(optim_state[key], spec.ep_fsdp_mesh)
             self.optimizer.load_state_dict(optim_state)
             return
 

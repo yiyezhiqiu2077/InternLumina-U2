@@ -87,4 +87,11 @@ class LLaDA2MoeConfig(PretrainedConfig):
         super().__init__(pad_token_id=pad_token_id, tie_word_embeddings=tie_word_embeddings, **kwargs)
 
 
+    def to_dict(self):
+        data = super().to_dict()
+        # This configuration class serves both official expert layouts.
+        data["model_type"] = self.model_type
+        return data
+
+
 __all__ = ["LLaDA2MoeConfig"]

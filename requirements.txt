@@ -1,6 +1,7 @@
 # Pinned to the versions we run inference with (Python 3.11, CUDA 12.4).
 # Install PyTorch first (see README "Installation"), then this file, then
-# `pip install -e VeOmni/ --no-deps`. FlashAttention-2 is not required.
+# Flash Attention for AToken (see below), then `pip install -e VeOmni --no-deps`.
+# U2 Backbone attention defaults to PyTorch SDPA.
 
 # -- core ---------------------------------------------------------------
 transformers==4.56.2
@@ -24,7 +25,7 @@ packaging==25.0
 h5py==3.12.1          # training: on-disk annotation cache (cache_ann_on_disk)
 
 # NOTE: flash-attn is required by the AToken visual tokenizer but must be
-# installed AFTER torch (see README step 3):
+# installed AFTER torch (see README "Installation"):
 #   pip install flash-attn==2.7.2.post1 --no-build-isolation
 
 # -- inference (AToken detokenizer, video sampling) ---------------------

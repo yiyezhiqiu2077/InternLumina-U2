@@ -188,6 +188,14 @@ def _dispatch_parameter(
     if parallel_plan is not None:
         tensor = parallel_plan.shard_tensor(tensor, full_param_name, orig_tensor.shape)
 
+    if hasattr(orig_tensor, "device_mesh") and orig_tensor.device.type == "cpu":
+        # FSDP2 CPUOffloadPolicy owns a pinned local shard. Preserve that storage
+        # and distribute on the communication device before copying into it.
+        mesh = orig_tensor.device_mesh
+        distributed = dtensor_factory(tensor.to(device=mesh.device_type, dtype=orig_tensor.dtype),
+                                      mesh, orig_tensor.placements)
+        orig_tensor.to_local().copy_(distributed.to_local().to("cpu"))
+        return
     tensor = tensor.to(orig_tensor)
     if hasattr(orig_tensor, "device_mesh"):  # dtensor
         if orig_tensor.device.type == "cpu":
@@ -318,6 +326,7 @@ def rank0_load_and_broadcast_weights(
     weights_path: str,
     init_device: Literal["cpu", "cuda", "npu"] = "cuda",
     dtensor_factory: Optional[Callable[["torch.Tensor", Any, Any], "torch.Tensor"]] = None,
+    parameter_device: Optional[str] = None,
 ):
     """
     This functions serves as the same purpose as `load_model_weights`
@@ -330,7 +339,7 @@ def rank0_load_and_broadcast_weights(
 
     buffer_dict = {name: buffer.clone() for name, buffer in model.named_buffers()}
     parameter_names_to_load = {name for name, _ in model.named_parameters()}
-    model.to_empty(device=init_device)
+    model.to_empty(device=parameter_device or init_device)
 
     # Get parallel plan if available
     parallel_plan = None
@@ -428,6 +437,14 @@ def rank0_load_and_broadcast_weights(
         empty_cache()
 
     post_process_after_weight_loading(model, buffer_dict, parameter_names_to_load, dtensor_factory)
+    if parameter_device == "cpu":
+        # CPU-offloaded parameters are gathered by FSDP; non-sharded buffers
+        # remain on the execution device (AR attention mask, rotary frequencies).
+        for module in model.modules():
+            for name, buffer in module._buffers.items():
+                if buffer is not None:
+                    module._buffers[name] = buffer.to(init_device)
+
 
 
 def post_process_after_weight_loading(

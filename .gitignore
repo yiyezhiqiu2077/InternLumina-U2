@@ -14,9 +14,31 @@ VeOmni/veomni.egg-info/
 third_party/
 data/example_run/
 # Local environments and generated artifacts
-.env.*
 *.env
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 *.coverage
+runs/
+
+# Training assets and private/runtime outputs
+/weights/
+/datasets/
+/checkpoints/
+/results/
+/deliverables/
+*.ckpt
+*.bin
+*.zip
+*.tar
+*.tar.gz
+*.tar.zst
+*.incomplete-*/
+wandb/
+tensorboard_logs/
+*.pem
+*.key
+/logs/
+checkpoint-*/
+model_assets/
+events.out.tfevents.*

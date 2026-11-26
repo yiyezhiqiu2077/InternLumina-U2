@@ -1,0 +1,66 @@
+model:
+  teacher: null
+  student: null
+  auxiliary: null
+  tokenizer: null
+  expert_parallel_size: 1
+  gradient_checkpointing: true
+  execution_mode: gpu
+  idle_optimizer_offload: false
+  ema_device: cpu
+  allow_development_weights: false
+data:
+  manifest: null
+  root: null
+  resolution: 512
+  halo: 1
+  mode: manifest
+  mixture: {interedit: 0.9, magicbrush: 0.05, maskedit: 0.05}
+  version: null
+  atoken_identity: null
+train:
+  output: null
+  resume: null
+  updates: 4000
+  micro_batch_size: 1
+  gradient_accumulation: 8
+  global_batch_size: auto
+  student_lr: 1.0e-6
+  auxiliary_lr: 1.0e-6
+  weight_decay: 0.01
+  betas: [0.9, 0.999]
+  epsilon: 1.0e-8
+  adamw_fused: true
+  adamw_foreach: false
+  warmup: 100
+  max_grad_norm: 1.0
+  auxiliary_rounds: 1
+  moe_balance_weight: 0.001
+  label_smoothing: 0.1
+  ema_decay: 0.9999
+  ema_warmup: true
+  save_every: 500
+  checkpoint_keep: 2
+  checkpoint_milestones: []
+  seed: 42
+  snapshot: false
+dimo:
+  initial_mask_ratio: 1.0
+  gt_ce: true
+  gt_weight: 0.1
+  gan: false
+  teacher_cfg_scale: 1.0
+  teacher_cfg_text: null
+  teacher_cfg_image: null
+  temperature: 1.0
+  ar_kv_cache: false
+  head_chunk_size: 32
+  cbc:
+    G: true
+    W: true
+    J: true
+    core_weight: 1.0
+    boundary_weight: 2.0
+    evidence_weight: 0.5
+    boundary_sigma: 1.0
+    core_margin: 1.0

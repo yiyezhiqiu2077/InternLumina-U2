@@ -27,6 +27,11 @@ class FinetuneConversationDataset(Dataset):
         logger.info(f"read dataset config from {config_path}")
         with open(config_path, "r") as f:
             self.config = yaml.load(f, Loader=yaml.FullLoader)
+        if self.config.get("relative_paths", False):
+            for meta in self.config["META"]:
+                path = Path(meta["path"])
+                if not path.is_absolute():
+                    meta["path"] = str(Path(config_path).resolve().parent / path)
         logger.info("DATASET CONFIG:")
         logger.info(self.config)
 

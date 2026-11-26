@@ -26,6 +26,7 @@ import json
 import math
 import random
 import re
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -1029,6 +1030,10 @@ class ItemProcessorBlkPad(ItemProcessorBase):
         max_text_length: Optional[int] = 2048,
         force_t2i_uncondition: Optional[bool] = False,
         t2i_think_uncondition_mode: str = "no_t2i_think_drop",
+        live_data_root: str = ".",
+        condition_drop_text: float = 0.1,
+        condition_drop_image: float = 0.1,
+        condition_drop_all: float = 0.1,
         *args,
         **kwargs,
     ):
@@ -1037,6 +1042,10 @@ class ItemProcessorBlkPad(ItemProcessorBase):
         self.max_len = max_len
         self.block_size = int(block_size or 32)
         self.max_text_length = int(max_text_length or 2048)
+        self.live_data_root = live_data_root
+        self.live_condition_dropout = dict(uncond_text=condition_drop_text, uncond_image=condition_drop_image, uncond=condition_drop_all)
+        if any(not math.isfinite(v) or v < 0 for v in self.live_condition_dropout.values()) or sum(self.live_condition_dropout.values()) > 1:
+            raise ValueError("condition dropout probabilities must be nonnegative and sum to <= 1")
         self.force_t2i_uncondition = bool(force_t2i_uncondition)
         if t2i_think_uncondition_mode not in T2I_THINK_UNCONDITION_MODES:
             raise ValueError(
@@ -1048,6 +1057,9 @@ class ItemProcessorBlkPad(ItemProcessorBase):
 
 
     def process_item(self, data_item: dict, training_mode=False) -> Tuple[dict]:
+        if data_item.get("task_type") == "mask_guided_edit":
+            from livemgt.dataset import process_mask_guided
+            return process_mask_guided(self, data_item)
         data_item = _normalize_flat_item(data_item)
         task_type = data_item.get("task_type")
         if task_type not in TEXT_UNDERSTANDING_TASKS and task_type not in IMAGE_OUTPUT_TASKS:
@@ -1190,6 +1202,9 @@ class ItemProcessorBlkPad(ItemProcessorBase):
         return result
 
     def predict_item_token_length(self, data_item: dict) -> int:
+        if data_item.get("task_type") == "mask_guided_edit":
+            from livemgt.dataset import estimate_length
+            return estimate_length(self, data_item)
         data_item = _normalize_flat_item(data_item)
         messages = data_item.get("messages") or []
         assistant_indices = [
@@ -1255,6 +1270,11 @@ def build_xllmx_dataset_sft_multitask_blkpad(
     max_text_length: Optional[int] = 2048,
     force_t2i_uncondition: Optional[bool] = False,
     t2i_think_uncondition_mode: str = "no_t2i_think_drop",
+    live_data_root: str = None,
+    condition_drop_text: float = 0.1,
+    condition_drop_image: float = 0.1,
+    condition_drop_all: float = 0.1,
+    processor_only: bool = False,
 ):
     item_processor = ItemProcessorBlkPad(
         tokenizer=tokenizer,
@@ -1263,5 +1283,11 @@ def build_xllmx_dataset_sft_multitask_blkpad(
         max_text_length=max_text_length,
         force_t2i_uncondition=force_t2i_uncondition,
         t2i_think_uncondition_mode=t2i_think_uncondition_mode,
+        live_data_root=live_data_root or str(Path(config_path).resolve().parent),
+        condition_drop_text=condition_drop_text, condition_drop_image=condition_drop_image,
+        condition_drop_all=condition_drop_all,
     )
+    if processor_only:
+        from types import SimpleNamespace
+        return SimpleNamespace(item_processor=item_processor)
     return FinetuneConversationDataset(config_path, item_processor=item_processor, cache_on_disk=cache_on_disk)

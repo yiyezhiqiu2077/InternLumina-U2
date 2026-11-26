@@ -113,6 +113,11 @@ class DataCollatorWithPadding(DataCollator):
         self.sp_enabled = get_parallel_state().sp_enabled
 
     def __call__(self, features: Sequence[Dict[str, "torch.Tensor"]]) -> Dict[str, "torch.Tensor"]:
+        if any("region_height" in feature for feature in features):
+            features = [dict(feature) for feature in features]
+            for feature in features:
+                for name in ("region_height", "region_width"):
+                    feature.setdefault(name, torch.zeros(len(feature["input_ids"]), dtype=torch.long))
         if any("loss_weights" in feature for feature in features):
             features = [dict(feature) for feature in features]
             for feature in features:
@@ -135,6 +140,8 @@ class DataCollatorWithPadding(DataCollator):
                 "attention_mask_ar",
                 "position_ids",
                 "type_position_ids",
+                "region_height",
+                "region_width",
                 "turn_ids",
                 "is_clean",
                 "block_ids",
@@ -166,6 +173,11 @@ class DataCollatorWithPacking(DataCollator):
     """
 
     def __call__(self, features: Sequence[Dict[str, "torch.Tensor"]]) -> Dict[str, "torch.Tensor"]:
+        if any("region_height" in feature for feature in features):
+            features = [dict(feature) for feature in features]
+            for feature in features:
+                for name in ("region_height", "region_width"):
+                    feature.setdefault(name, torch.zeros(len(feature["input_ids"]), dtype=torch.long))
         seqlens = torch.tensor([len(feature["input_ids"]) for feature in features], dtype=torch.long)
         batch = {"cu_seqlens": len2culen(seqlens)}
 
@@ -187,7 +199,7 @@ class DataCollatorWithPacking(DataCollator):
             keys.update(feature.keys())
 
         for input_name in keys:
-            if input_name in ("input_ids", "attention_mask", "labels", "type_position_ids", "turn_ids", "is_clean", "block_ids", "position_ids", "loss_weights"):
+            if input_name in ("input_ids", "attention_mask", "labels", "type_position_ids", "turn_ids", "is_clean", "block_ids", "position_ids", "loss_weights", "region_height", "region_width"):
                 batch[input_name] = torch.cat([feature[input_name] for feature in features])
             else:
                 # Some example types (e.g. pure text) may not provide optional debug fields like `all_len`.
@@ -207,6 +219,11 @@ class DataCollatorWithPositionIDs(DataCollator):
     """
 
     def __call__(self, features: Sequence[Dict[str, "torch.Tensor"]]) -> Dict[str, "torch.Tensor"]:
+        if any("region_height" in feature for feature in features):
+            features = [dict(feature) for feature in features]
+            for feature in features:
+                for name in ("region_height", "region_width"):
+                    feature.setdefault(name, torch.zeros(len(feature["input_ids"]), dtype=torch.long))
         if any("loss_weights" in feature for feature in features):
             features = [dict(feature) for feature in features]
             for feature in features:
@@ -216,7 +233,7 @@ class DataCollatorWithPositionIDs(DataCollator):
                 )
         batch = {}
         for input_name in features[0].keys():
-            if input_name in ("input_ids", "attention_mask", "labels", "type_position_ids", "position_ids", "turn_ids", "is_clean", "block_ids", "loss_weights"):
+            if input_name in ("input_ids", "attention_mask", "labels", "type_position_ids", "position_ids", "turn_ids", "is_clean", "block_ids", "loss_weights", "region_height", "region_width"):
                 batch[input_name] = torch.cat([feature[input_name] for feature in features], dim=-1).unsqueeze(0)
             else:
                 batch[input_name] = default_collate([feature[input_name] for feature in features])
@@ -258,6 +275,11 @@ class UnpackDataCollator(DataCollator):
     """
 
     def __call__(self, features: Sequence[Dict[str, "torch.Tensor"]]) -> Dict[str, "torch.Tensor"]:
+        if any("region_height" in feature for feature in features):
+            features = [dict(feature) for feature in features]
+            for feature in features:
+                for name in ("region_height", "region_width"):
+                    feature.setdefault(name, torch.zeros(len(feature["input_ids"]), dtype=torch.long))
         return features[0]
 
 

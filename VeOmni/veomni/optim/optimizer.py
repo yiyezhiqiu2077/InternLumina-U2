@@ -300,6 +300,7 @@ def build_optimizer(
     no_decay_modules: Optional[List[str]] = None,
     no_decay_params: Optional[List[str]] = None,
     param_lr_overrides: Optional[Mapping[str, float]] = None,
+    foreach: Optional[bool] = None,
 ) -> "torch.optim.Optimizer":
     if param_groups is not None and param_lr_overrides:
         raise ValueError("param_groups and param_lr_overrides cannot be used together.")
@@ -326,6 +327,7 @@ def build_optimizer(
             no_decay_modules,
             no_decay_params,
             param_lr_overrides,
+            foreach=foreach,
         )
 
     if param_groups is None:
@@ -355,8 +357,7 @@ def build_optimizer(
         )
 
     if optimizer_type == "adamw":
-        foreach = not fused
-        fused = fused
+        foreach = not fused if foreach is None else foreach
         optim = AdamW(param_groups, lr, betas, eps, weight_decay, fused=fused, foreach=foreach)
     elif optimizer_type == "anyprecision_adamw":
         optim = AnyPrecisionAdamW(param_groups, lr, betas, eps, weight_decay)
@@ -378,6 +379,7 @@ def build_ep_fsdp2_optimizer(
     no_decay_modules: Optional[List[str]] = None,
     no_decay_params: Optional[List[str]] = None,
     param_lr_overrides: Optional[Mapping[str, float]] = None,
+    foreach: Optional[bool] = None,
 ):
     """
     Build a MultiOptimizer instance when model is parallelized with EP+FSDP2
@@ -405,10 +407,10 @@ def build_ep_fsdp2_optimizer(
     )
 
     def _build(groups: Sequence[Dict[str, Any]]) -> Optimizer:
-        foreach = False if is_torch_npu_available() else (not fused)
+        foreach_ = False if is_torch_npu_available() else ((not fused) if foreach is None else foreach)
         fused_ = False if is_torch_npu_available() else fused
         if optimizer_type == "adamw":
-            return AdamW(groups, lr, betas, eps, weight_decay, fused=fused_, foreach=foreach)
+            return AdamW(groups, lr, betas, eps, weight_decay, fused=fused_, foreach=foreach_)
         elif optimizer_type == "anyprecision_adamw":
             return AnyPrecisionAdamW(groups, lr, betas, eps, weight_decay)
         else:
