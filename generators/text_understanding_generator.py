@@ -49,8 +49,8 @@ def _checkpoint_weight_keys(checkpoint: Path):
     return None
 
 
-def _validate_checkpoint_layout(checkpoint: str) -> None:
-    """Reject packed MoE weights that this inference model cannot consume."""
+def _validate_checkpoint_layout(checkpoint: str, allow_packed=False) -> None:
+    """Check expert layout before loading; packed support is inference opt-in."""
     path = Path(checkpoint)
     if not path.is_dir():
         return
@@ -59,6 +59,13 @@ def _validate_checkpoint_layout(checkpoint: str) -> None:
         return
     packed = [key for key in keys if _PACKED_EXPERT_KEY.search(key)]
     split = any(_SPLIT_EXPERT_KEY.search(key) for key in keys)
+    if packed and allow_packed:
+        if split:
+            raise ValueError('Checkpoint mixes packed and split expert weights')
+        config = json.loads((path / 'config.json').read_text())
+        if config.get('model_type') != 'llada2_moe_veomni':
+            raise ValueError('Packed expert weights require model_type=llada2_moe_veomni')
+        return
     if packed:
         raise ValueError(
             "Incompatible packed MoE checkpoint: found keys such as "
@@ -71,9 +78,10 @@ def _validate_checkpoint_layout(checkpoint: str) -> None:
         )
 
 
-def load_inference_model(checkpoint: str, device: str = "cuda", dtype=torch.bfloat16):
+def load_inference_model(checkpoint: str, device: str = "cuda", dtype=torch.bfloat16,
+                         moe_backend=None, expert_layout="auto", cfg_batch=True):
     """Load an SFT checkpoint with the same LM class used in training."""
-    _validate_checkpoint_layout(checkpoint)
+    _validate_checkpoint_layout(checkpoint, allow_packed=moe_backend is not None)
     from models.internluminau2.modeling_internluminau2 import LLaDA2MoeModelLM
 
     model = LLaDA2MoeModelLM.from_pretrained(
@@ -82,7 +90,12 @@ def load_inference_model(checkpoint: str, device: str = "cuda", dtype=torch.bflo
         device_map="cpu",
         attn_implementation="sdpa",
     )
-    return model.to(device).eval()
+    model = model.to(device).eval()
+    if moe_backend is not None:
+        from models.internluminau2.inference_backend import configure
+        configure(model, moe_backend, expert_layout)
+        model._live_cfg_batch = cfg_batch
+    return model
 
 
 def build_bd_infer_attention_mask_4d(

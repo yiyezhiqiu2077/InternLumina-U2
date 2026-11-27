@@ -24,11 +24,13 @@ class Inference(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             args = defaults(root)
+            self.assertEqual(args.moe_backend, 'auto')
+            self.assertTrue(args.ar_kv_cache and args.cfg_batch and args.sparse and args.condition_cache)
             Path(args.cases).write_text(json.dumps(dict(source='image with spaces.png', mask='mask.png',
                 instruction='Make it blue.', seed=17, cfg=0, cfg_text=2., cfg_img=1.5, condition_cache=False)) + '\n')
             case = livemgt_eval.load_cases(args.cases, args)[0]
             self.assertEqual(case.source, str(root / 'image with spaces.png'))
-            self.assertEqual((case.steps, case.seed, case.cfg_text, case.cfg_img), (18, 17, 2., 1.5))
+            self.assertEqual((case.steps, case.seed, case.cfg_text, case.cfg_img), (64, 17, 2., 1.5))
             self.assertFalse(case.condition_cache)
             row = dict(source='a.png', source_tokens='a.pt', mask='mask.png', instruction='Edit.')
             Path(args.cases).write_text(json.dumps(row))

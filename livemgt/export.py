@@ -8,7 +8,7 @@ def export_assets(output, model_type=None, dtype="bfloat16"):
     output=Path(output)
     output.mkdir(parents=True,exist_ok=True)
     source=Path(__file__).resolve().parents[1]/'models/internluminau2'
-    for name in ('modeling_internluminau2.py','configuration_internluminau2.py','tokenbridge.py','parallel_plan.py','dimo.py'):
+    for name in ('modeling_internluminau2.py','configuration_internluminau2.py','tokenbridge.py','parallel_plan.py','dimo.py','inference_backend.py'):
         destination=output/name
         if destination.resolve()!=(source/name).resolve():
             shutil.copyfile(source/name,destination)

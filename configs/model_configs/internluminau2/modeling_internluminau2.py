@@ -1264,6 +1264,11 @@ class LLaDA2MoeModel(LLaDA2MoePreTrainedModel):
         return_dict: Optional[bool] = None,
         **kwargs,
     ) -> Union[Tuple, MoeModelOutputWithPast]:
+        block_context = kwargs.get("live_block_context")
+        if block_context is not None:
+            from .inference_backend import forward
+            return forward(self, input_ids, type_position_ids, position_ids, block_context,
+                           kwargs.get("region_height"), kwargs.get("region_width"))
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
         output_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states

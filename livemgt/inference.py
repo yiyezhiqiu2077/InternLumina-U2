@@ -29,9 +29,12 @@ def add_inference_options(parser, phase):
     parser.add_argument('--dtype', choices=['bf16', 'fp32'], default='bf16')
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--temperature', type=float, default=1.)
-    parser.add_argument('--ar-kv-cache', action='store_true')
+    parser.add_argument('--ar-kv-cache', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--moe-backend', choices=['auto', 'grouped', 'split'], default='auto')
+    parser.add_argument('--expert-layout', choices=['auto', 'packed', 'split'], default='auto')
     if phase != 'dimo':
-        parser.add_argument('--steps', type=int, default=18)
+        parser.add_argument('--cfg-batch', action=argparse.BooleanOptionalAction, default=True)
+        parser.add_argument('--steps', type=int, default=64)
         parser.add_argument('--cfg', type=float, default=1.)
         parser.add_argument('--cfg-text', type=float)
         parser.add_argument('--cfg-img', type=float)
@@ -61,12 +64,13 @@ class InferenceSession:
     loading_seconds: dict
 
     @classmethod
-    def load(cls, checkpoint, atoken, dtype='bf16'):
+    def load(cls, checkpoint, atoken, dtype='bf16', moe_backend='auto', expert_layout='auto', cfg_batch=True):
         from atoken_inference.atoken_wrapper import ATokenWrapper
         timings = {}
         torch.cuda.synchronize()
         start = time.perf_counter()
-        model = load_inference_model(checkpoint, dtype=torch.bfloat16 if dtype == 'bf16' else torch.float32)
+        model = load_inference_model(checkpoint, dtype=torch.bfloat16 if dtype == 'bf16' else torch.float32,
+            moe_backend=moe_backend, expert_layout=expert_layout, cfg_batch=cfg_batch)
         torch.cuda.synchronize()
         timings['model'] = time.perf_counter() - start
         start = time.perf_counter()
@@ -116,7 +120,8 @@ def run_case(session, args, phase):
         generated, stats = generate_edit(session.model, session.tokenizer, tokens, region, args.instruction,
             sparse=args.sparse, condition_cache=args.condition_cache, timesteps=args.steps,
             cfg_scale=args.cfg, cfg_text=args.cfg_text, cfg_img=args.cfg_img,
-            temperature=args.temperature, seed=args.seed, ar_kv_cache=args.ar_kv_cache)
+            temperature=args.temperature, seed=args.seed, ar_kv_cache=args.ar_kv_cache,
+            cfg_batch=args.cfg_batch)
     else:
         branches = build_branches(session.tokenizer, tokens, region, args.instruction, True, 'cuda')
         with torch.no_grad():
@@ -160,7 +165,9 @@ def single_image_main(phase):
         parser.error(str(error))
     torch.set_num_threads(8)
     setup_seed(args.seed)
-    session = InferenceSession.load(args.checkpoint, args.atoken, args.dtype)
+    session = InferenceSession.load(args.checkpoint, args.atoken, args.dtype,
+        moe_backend=getattr(args, 'moe_backend', 'auto'), expert_layout=getattr(args, 'expert_layout', 'auto'),
+        cfg_batch=getattr(args, 'cfg_batch', True))
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)
     (out / 'loading.json').write_text(json.dumps(session.loading_seconds, indent=2) + '\n')

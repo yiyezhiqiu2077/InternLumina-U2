@@ -1,28 +1,15 @@
-# Packed-expert model config (training)
+# Packed-expert configuration
 
-Identical to `../internluminau2/` except for one field:
+`model_type: llada2_moe_veomni` selects packed expert parameters:
 
-    "model_type": "llada2_moe_veomni"
+```text
+model.layers.N.mlp.experts.{gate_proj,up_proj,down_proj}
+```
 
-That string is what selects the **packed** MoE expert layout
-(`LLaDA2MoeSparseMoeBlock._setup_fuse_moe_experts`), where all experts of a layer
-live in single stacked parameters:
+Training requires this layout. Convert split checkpoints with
+`scripts/moe_convertor.py -m merge`.
 
-    model.layers.N.mlp.experts.{gate_proj,up_proj,down_proj}   # [num_experts, ...]
-
-The inference config (`model_type: "llada2_moe"`) instead builds a per-expert
-`nn.ModuleList`:
-
-    model.layers.N.mlp.experts.<i>.{gate_proj,up_proj,down_proj}.weight
-
-The two layouts pair with the two checkpoint exports:
-
-| use        | this config                  | checkpoint      | expert layout |
-|------------|------------------------------|-----------------|---------------|
-| training   | `internluminau2_packed/`     | `hf_ckpt`       | packed        |
-| inference  | `internluminau2/`            | `hf_ckpt_split` | per-expert    |
-
-Mixing them does **not** raise on its own: the loader reports
-`Unexpected key in state dict: ...mlp.experts.gate_proj` for every MoE layer and
-then trains from randomly initialised experts. `tasks/train_sft.py` therefore
-asserts the packed model_type at startup.
+LiveMGT inference accepts both packed and split checkpoints. `--moe-backend auto`
+selects Grouped GEMM for BF16 and Split for FP32; `--expert-layout auto` adapts
+the in-memory layout when needed. Weight layout and inference backend are
+selected independently of the training Fused MoE implementation.

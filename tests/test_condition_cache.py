@@ -40,7 +40,7 @@ class CacheRegression(unittest.TestCase):
                 kwargs=inputs[branch]
                 kwargs['input_ids'][active[branch]]=5000 if step==0 else 17
                 torch.testing.assert_close(cached(cat=branch,**kwargs),live(cat=branch,**kwargs),rtol=0,atol=0)
-                keys,values=cached.caches[branch]
+                keys,values=zip(*(cached.caches[branch][i] for i in sorted(cached.caches[branch])))
                 self.assertTrue(all(key.shape[1:3]==(1,p) for key in keys))
                 if step==0:saved[branch]=[(key.clone(),value.clone(),key.data_ptr(),value.data_ptr()) for key,value in zip(keys,values)]
                 else:
@@ -48,6 +48,10 @@ class CacheRegression(unittest.TestCase):
                         torch.testing.assert_close(key,k,rtol=0,atol=0);torch.testing.assert_close(value,v,rtol=0,atol=0)
                         self.assertEqual((key.data_ptr(),value.data_ptr()),(kptr,vptr))
         self.assertFalse(live.caches)
+        self.assertEqual(cached.stats()['backbone_calls'],4)
+        self.assertEqual(cached.stats()['processed_tokens'],24)
+        self.assertEqual(live.stats()['processed_tokens'],32)
+        self.assertEqual(cached.stats()['effective_tokens']['cond']['spatial_tokens'],2)
 
 
 if __name__=='__main__':unittest.main()

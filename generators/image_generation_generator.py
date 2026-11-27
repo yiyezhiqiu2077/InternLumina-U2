@@ -649,6 +649,7 @@ def generate_image_ar(
     accel_preset: str = "off",
     grid_hw: Optional[tuple] = None,
     return_accel_stats: bool = False,
+    return_stats: bool = False,
     **accel_overrides,
 ) -> torch.LongTensor:
     """Iteratively generate all output-image VQ positions.
@@ -693,12 +694,15 @@ def generate_image_ar(
             plateau tier is preset-only (see generators/accel_presets.py).
         grid_hw: (grid_h, grid_w) of the image token grid. Required by the
             presets that enable the plateau/Halton tier.
-        return_accel_stats: Return (vq_ids, stats) with round and forward counts.
+        return_accel_stats: Return the native acceleration statistics.
+        return_stats: Return (vq_ids, stats), including actual rounds and effective token counts.
 
     Returns:
         Tensor [1, number_of_spatial_positions, 8], with NEW_LINE removed.
     """
 
+    if debug and return_stats:
+        raise ValueError('debug and return_stats cannot be combined')
     accel = resolve_accel_preset(accel_preset)
     unknown = set(accel_overrides) - set(accel)
     if unknown:
@@ -984,7 +988,7 @@ def generate_image_ar(
                     plateau_min_samples=int(accel.get("plateau_min_samples", 4)),
                     conf_ema_beta=float(accel.get("conf_ema_beta", 0.7)),
                     halton=bool(accel["halton"]),
-                    return_stats=return_accel_stats,
+                    return_stats=return_accel_stats or return_stats,
                 )
             except torch.cuda.OutOfMemoryError as exc:
                 # The packed decode runs cond and uncond as one B=2 forward, so its
@@ -1000,6 +1004,15 @@ def generate_image_ar(
                     "lower the output resolution, run with accel_preset='off', or use a "
                     "device with more memory. Original error: " + str(exc)
                 ) from exc
+
+    if getattr(model, '_live_inference_backend', None) and not getattr(model, '_live_is_proxy', False):
+        from livemgt.generator import ConditionedBackbone
+        prefixes = {'cond': user_prefix_len}
+        if dual_cfg:
+            prefixes.update(uncond_text=uncon_text_user_prefix_len, uncond_image=uncon_image_user_prefix_len)
+        else:
+            prefixes['uncond'] = uncon_user_prefix_len
+        model = ConditionedBackbone(model, prefixes, cfg_batch=getattr(model, '_live_cfg_batch', True))
 
     img_ans_mask = (type_position_ids == 4)  # [1, full_cond_sequence]
     img_ans_global_indices = torch.nonzero(img_ans_mask[0], as_tuple=False).squeeze(-1)
@@ -1034,6 +1047,24 @@ def generate_image_ar(
         ):
             raise ValueError(f"{branch_name} initial image MASK pattern does not match cond")
 
+    def branch_request(ids, roles, mask, pos):
+        return dict(input_ids=ids, type_position_ids=roles, attention_mask=mask,
+                    position_ids=pos, infer_t2i=True, use_cache=False)
+    requests = [('cond', branch_request(input_ids, type_position_ids, cond_t2i_attn_mask, position_ids))]
+    if dual_cfg:
+        requests.extend([
+            ('uncond_text', branch_request(uncon_text_input_ids, uncon_text_type_position_ids,
+                uncon_text_t2i_attn_mask, uncon_text_position_ids)),
+            ('uncond_image', branch_request(uncon_image_input_ids, uncon_image_type_position_ids,
+                uncon_image_t2i_attn_mask, uncon_image_position_ids))])
+    elif not single_branch_cfg:
+        requests.append(('uncond', branch_request(uncon_input_ids, uncon_type_position_ids,
+            uncond_t2i_attn_mask, uncon_position_ids)))
+    compact = getattr(model, '_live_is_proxy', False)
+    if compact:
+        model.prepare(requests)
+    rounds = 0
+
     vq_mask = input_ids[img_ans_mask] == mask_token_id  # [image_turn_tokens, 8]
     # All eight codebooks at one spatial position are masked/committed together,
     # so codebook 0 is sufficient to decide whether the position is unknown.
@@ -1046,6 +1077,7 @@ def generate_image_ar(
     for step in range(timesteps):
         if unknown_cnt.item() == 0:
             break
+        rounds += 1
 
         # keep_n is the target number of spatial positions that remain MASKed
         # after this round. The cosine schedule decreases it toward zero; the
@@ -1059,60 +1091,21 @@ def generate_image_ar(
             # infer_t2i returns hidden states only for type-4 image-answer
             # positions. Explicit position_ids, when supplied by blkpad, are
             # consumed by model RoPE; they do not alter physical tensor length.
-            cond_hidden_states = model(
-                input_ids=input_ids,
-                type_position_ids=type_position_ids,
-                attention_mask=cond_t2i_attn_mask,
-                position_ids=position_ids,
-                infer_t2i=True,
-                cat='cond',
-                use_cache=False,
-            )
-
+            if hasattr(model, 'forward_branches'):
+                predictions = model.forward_branches(requests)
+            else:
+                predictions = {name: model(cat=name, **args) for name, args in requests}
+            cond_hidden_states = predictions['cond']
             if dual_cfg:
-                uncon_text_hidden_states = model(
-                    input_ids=uncon_text_input_ids,
-                    type_position_ids=uncon_text_type_position_ids,
-                    attention_mask=uncon_text_t2i_attn_mask,
-                    position_ids=uncon_text_position_ids,
-                    infer_t2i=True,
-                    cat='uncond_text',
-                    use_cache=False,
-                )
-                uncon_image_hidden_states = model(
-                    input_ids=uncon_image_input_ids,
-                    type_position_ids=uncon_image_type_position_ids,
-                    attention_mask=uncon_image_t2i_attn_mask,
-                    position_ids=uncon_image_position_ids,
-                    infer_t2i=True,
-                    cat='uncond_image',
-                    use_cache=False,
-                )
-                if (
-                    uncon_text_hidden_states.shape != cond_hidden_states.shape
-                    or uncon_image_hidden_states.shape != cond_hidden_states.shape
-                ):
-                    raise ValueError(
-                        "dual-CFG hidden-state shapes must match: "
-                        f"cond={cond_hidden_states.shape}, "
-                        f"text={uncon_text_hidden_states.shape}, "
-                        f"image={uncon_image_hidden_states.shape}"
-                    )
-                hidden_states = (
-                    cond_hidden_states
+                uncon_text_hidden_states = predictions['uncond_text']
+                uncon_image_hidden_states = predictions['uncond_image']
+                if not (cond_hidden_states.shape == uncon_text_hidden_states.shape == uncon_image_hidden_states.shape):
+                    raise ValueError('Dual-CFG image hidden-state shapes differ')
+                hidden_states = (cond_hidden_states
                     + cfg_text * (cond_hidden_states - uncon_text_hidden_states)
-                    + cfg_img * (cond_hidden_states - uncon_image_hidden_states)
-                )
+                    + cfg_img * (cond_hidden_states - uncon_image_hidden_states))
             elif not single_branch_cfg:
-                uncond_hidden_states = model(
-                    input_ids=uncon_input_ids,
-                    type_position_ids=uncon_type_position_ids,
-                    attention_mask=uncond_t2i_attn_mask,
-                    position_ids=uncon_position_ids,
-                    infer_t2i=True,
-                    cat='uncond',
-                    use_cache=False,
-                )
+                uncond_hidden_states = predictions['uncond']
             # Hidden-state CFG convention: cfg_scale=4 computes
             # 5*cond - 4*uncond. Identical branches reduce exactly to cond.
             if not dual_cfg:
@@ -1219,4 +1212,9 @@ def generate_image_ar(
         vq_len_val = int(vq_len.item()) if vq_len.numel() == 1 else int(vq_len[0].item())
         debug_info = {"name": "generate_image_ar", "total_to_generate": vq_len_val, "steps": debug_steps}
         return (vq_ids, debug_info)
+    if return_stats:
+        stats = model.stats() if compact else dict(
+            backbone_calls=rounds*len(requests), processed_tokens=rounds*sum(
+                args['input_ids'].shape[1] for _, args in requests))
+        return vq_ids, dict(stats, actual_sampling_rounds=rounds)
     return vq_ids

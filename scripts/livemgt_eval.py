@@ -11,7 +11,7 @@ from livemgt.inference import InferenceSession, add_inference_options, run_case,
 def load_cases(manifest, defaults):
     manifest = Path(manifest).resolve()
     common = {'seed', 'resolution', 'halo', 'crop', 'temperature', 'ar_kv_cache', 'mask_dataset'}
-    options = common | ({'steps', 'cfg', 'cfg_text', 'cfg_img', 'condition_cache', 'sparse'}
+    options = common | ({'steps', 'cfg', 'cfg_text', 'cfg_img', 'condition_cache', 'sparse', 'cfg_batch'}
                         if defaults.phase == 'sft' else set())
     cases = []
     for index, line in enumerate(manifest.read_text().splitlines()):
@@ -41,7 +41,9 @@ def evaluate(args):
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(8)
-    session = InferenceSession.load(args.checkpoint, args.atoken, args.dtype)
+    session = InferenceSession.load(args.checkpoint, args.atoken, args.dtype,
+        moe_backend=getattr(args, 'moe_backend', 'auto'), expert_layout=getattr(args, 'expert_layout', 'auto'),
+        cfg_batch=getattr(args, 'cfg_batch', True))
     (out / 'loading.json').write_text(json.dumps(session.loading_seconds, indent=2) + '\n')
     (out / 'config.json').write_text(json.dumps(vars(args), indent=2) + '\n')
     for case in cases:
